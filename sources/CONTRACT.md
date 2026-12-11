@@ -39,3 +39,27 @@ absolute:
 script can't see, so `pentagon.py doctor` reports it as agent-confirm. A
 source that runs a script instead declares `requires` (`env`, `cmd`, `file`),
 which doctor checks. `null` removes a source.
+
+## Sweeping
+
+A source can also have a `sweep`, so prism can search it on a schedule
+without an agent:
+
+```json
+{"sources": {"jira": {"doc": "…", "sweep": {"module": "/Users/me/pentagon-sources/jira.py", "token": "JIRA_TOKEN"}}}}
+```
+
+`token` names an environment variable, or on macOS a keychain item, which
+scheduled runs can read where they can't see your shell's variables:
+`security add-generic-password -s pentagon -a JIRA_TOKEN -w`. The module
+defines one function:
+
+```python
+def search(terms, since, limit, token):
+    """Hits for any of terms (a topic's aliases) since an ISO time, at most limit,
+    each {"title", "url", "excerpt", "at"}, where excerpt is the whole text."""
+```
+
+Raise on failure: the sweep keeps that source's cursor and tries again next
+time. pentagon's are [linear.py](linear.py), [slack.py](slack.py) and
+[notion.py](notion.py).

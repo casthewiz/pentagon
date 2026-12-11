@@ -26,13 +26,53 @@ Sources run through the agent's own MCP connectors, so there are no API keys
 to manage: if your agent can reach a tool, pentagon can use it. The skill is
 [pentagon-canvass](skills/pentagon-canvass/SKILL.md).
 
+## Prism
+
+A canvass is a snapshot. Prism keeps a dossier current once you follow it:
+
+```bash
+python3 pentagon.py prism follow 3 --alias "Acme" --alias "Acme Corp"
+python3 pentagon.py prism install     # sweep on a schedule (launchd)
+```
+
+New mentions reach a followed dossier two ways:
+
+- **Sweeps.** Each source with a [sweep module](sources/CONTRACT.md#sweeping)
+  is searched for the aliases since its cursor, every `--every` minutes
+  (default 60). Linear, Slack and Notion have one; each needs a token
+  (`LINEAR_API_KEY`, a Slack user token with `search:read` as
+  `SLACK_USER_TOKEN`, a Notion integration token as `NOTION_TOKEN`). Put
+  them in the keychain so scheduled runs can read them:
+  `security add-generic-password -s pentagon -a LINEAR_API_KEY -w`.
+- **In passing.** When any agent's MCP call returns text naming an alias, the
+  hooks file it as a finding, cited with the nearest link. That costs nothing:
+  the agent fetched it anyway.
+
+A hit that names an alias (plural and possessive count) is a finding. Any
+other search hit goes to the dossier's **Unsorted** bin, which a
+[classifier](classifiers/CONTRACT.md) sorts if you pick one
+(`"prism": {"classifier": "claude"}`), or you do in the app. Budgets in
+config keep sweeps cheap:
+
+```json
+{"prism": {"every_minutes": 60, "tick_minutes": 5, "lookback_days": 7,
+           "budget": {"items_per_sweep": 500, "classify_items_per_day": 200, "unsorted_ttl_days": 14}}}
+```
+
+A sweep stops at `items_per_sweep` and picks up there next time;
+`prism sweep --estimate` and `prism classify --estimate` count what they would
+do without writing anything.
+
 ## Hooks
 
-`install` also adds a hook to each host (Claude Code's and Codex's
-`PreToolUse`, Grok Build's `beforeMCPExecution` and `beforeShellExecution`)
-that logs every MCP call and which dossiers a session writes to, so each
-dossier lists the calls behind it, including searches that found nothing. It
-never blocks a tool. Codex runs it once you trust it with `/hooks`.
+`install` also adds a hook to each host. Before a call (Claude Code's and
+Codex's `PreToolUse`, Grok Build's `beforeMCPExecution` and
+`beforeShellExecution`) it logs every MCP call and which dossiers a session
+writes to, so each dossier lists the calls behind it, including searches that
+found nothing. After one (`PostToolUse`, `afterMCPExecution`) it files what
+the call returned about followed dossiers, except the ones that session is
+canvassing itself. It never blocks a tool. Codex runs it once you trust it
+with `/hooks`.
 
 ## The CLI
 
@@ -46,12 +86,15 @@ never blocks a tool. Codex runs it once you trust it with `/hooks`.
 | `dossier brief ID FILE` | Attaches the brief |
 | `finding add ID --source S --excerpt TEXT [--title] [--url] [--at]` | Records a finding |
 | `gap add ID --source S --reason TEXT` | Records a source that had nothing |
+| `prism follow ID [--alias A ...] [--every MIN]` / `unfollow ID` / `list` | Follows a dossier / stops / lists what's followed |
+| `prism sweep` / `classify` / `run [--estimate]` | Sweeps due dossiers / sorts unsorted hits / both |
+| `prism install` / `uninstall` | Schedules `prism run` with launchd / stops it |
 | `install` | Links the skills and hooks into every agent host it finds |
-| `doctor` / `config` | Shows hosts and sources / prints the merged config |
+| `doctor` / `config` | Shows hosts, sources, classifiers and prism / prints the merged config |
 
 ## Configuration
 
-Hosts and sources are declared in [defaults.json](defaults.json), layered
+Hosts, sources, classifiers and prism's budgets are declared in [defaults.json](defaults.json), layered
 with `~/.pentagon/config.json` and a project's `.pentagon/config.json`. Later
 layers win: dicts merge, other values replace, `null` deletes. Adding a
 source is a markdown doc and one config line; see the
@@ -61,18 +104,20 @@ source is a markdown doc and one config line; see the
 
 A desktop app (Tauri) shows every dossier: the brief, coverage by source with
 gaps called out, and the findings with links back to each source. It reads the
-same database and fills in live while a canvass runs.
+same database and fills in live while a canvass runs or prism files something.
 Each dossier's pentagon shows its state, checked in this order:
 
 | State | When | Pentagon |
 | --- | --- | --- |
 | Canvassing | written to in the last 2 minutes | spins fast on Y |
+| Listening | prism follows it | holds still, radar rings going out |
 | Failed | no brief, and nothing written for 15 minutes: the canvass stopped | stands still under a `!` |
 | Waiting | no brief yet | tumbles slowly on X |
 | Gaps | briefed, some source had nothing | wobbles on X |
 | Done | briefed, no gaps | flips now and then on Y |
 
 A write is a finding, a gap, or an MCP call the [hooks](#hooks) tied to the dossier.
+Findings prism filed say how they got there: a sweep, in passing, or classified.
 
 ```bash
 cd app && cargo run --release

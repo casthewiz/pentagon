@@ -46,11 +46,18 @@
   .mascot.waiting { animation: spin-x 6s ease-in-out infinite; }
   .mascot.gaps { animation: wobble-x 2.4s ease-in-out infinite alternate; }
   .mascot.done { animation: flip-y 10s ease-in-out infinite; }
+  /* listening: prism follows the dossier; the pentagon holds still while radar rings go out from it */
+  .stage.listening::before, .stage.listening::after { content: ""; position: absolute; inset: -25%; border-radius: 50%;
+    border: 2px solid var(--bar); opacity: 0; animation: ping 2.6s ease-out infinite; }
+  .stage.listening::after { animation-delay: 1.3s; }
+  @keyframes ping { from { transform: scale(.5); opacity: .7; } to { transform: scale(1.3); opacity: 0; } }
   @keyframes spin-y { to { transform: rotateY(360deg); } }
   @keyframes spin-x { to { transform: rotateX(360deg); } }
   @keyframes wobble-x { from { transform: rotateX(-35deg); } to { transform: rotateX(35deg); } }
   @keyframes flip-y { 0%, 85% { transform: rotateY(0); } 100% { transform: rotateY(360deg); } }
-  @media (prefers-reduced-motion: reduce) { .mascot, .alert { animation: none !important; } }
+  @media (prefers-reduced-motion: reduce) { .mascot, .alert, .stage::before, .stage::after { animation: none !important; }
+    .stage.listening::before { opacity: .5; } }
+  .via { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
   header { display: flex; gap: 16px; align-items: center; }
   .empty { color: var(--muted); padding: 16px; }
 </style>
@@ -73,7 +80,9 @@ function el(tag, attrs = {}, ...kids) {
 
 // each dossier's mood comes from the app's query (DOSSIERS in main.rs)
 const MOODS = { working: "Canvassing", waiting: "Waiting on a brief", failed: "Stalled: no brief, idle 15 minutes",
-                gaps: "Briefed, with gaps", done: "Briefed, no gaps" };
+                gaps: "Briefed, with gaps", done: "Briefed, no gaps", listening: "Listening (prism)" };
+// how a finding got here; a canvass's own findings carry no label
+const VIA = { ambient: "seen in passing", sweep: "prism sweep", classify: "prism, classified" };
 const mascot = (m, size) => el("span", { class: `stage ${m}`, title: MOODS[m] },
   el("img", { class: `mascot ${m}`, src: "pentagon.svg", alt: MOODS[m], width: size, height: size }),
   ...(m === "failed" ? [el("span", { class: "alert", "aria-hidden": "true", text: "!" })] : []));
@@ -88,7 +97,8 @@ async function refresh() {
     const b = el("button", { "aria-current": String(d.id === current) },
       mascot(d.mood, 22), el("div", { text: d.topic }),
       el("span"),
-      el("div", { class: "meta", text: `${d.created.slice(0, 10)} · ${plural(d.findings, "finding")} · ${plural(d.gaps, "gap")}` }));
+      el("div", { class: "meta", text: `${d.created.slice(0, 10)} · ${plural(d.findings, "finding")} · ${plural(d.gaps, "gap")}`
+        + (d.unsorted ? ` · ${d.unsorted} unsorted` : "") }));
     b.onclick = () => { current = d.id; refresh(); };
     return b;
   }) : [el("p", { class: "empty", text: "No dossiers yet." })]));
@@ -114,22 +124,27 @@ function show(d) {
       el("div", { text: String(n) }));
   }
 
-  const findings = Object.entries(bySource).map(([s, fs]) => el("div", { class: "source" },
-    el("h4", { text: s }),
-    ...fs.map(f => {
-      const head = f.title || f.excerpt.slice(0, 80);
-      const title = /^https?:\/\//.test(f.url || "") ? el("a", { text: head, href: "#" }) : el("strong", { text: head });
-      if (title.tagName === "A") title.onclick = e => { e.preventDefault(); openUrl(f.url); };
-      return el("div", { class: "finding" }, title, el("span", { class: "when", text: f.at || "" }),
-        f.title ? el("div", { text: f.excerpt }) : "");
-    })));
+  const item = f => {
+    const head = f.title || f.excerpt.slice(0, 80);
+    const title = /^https?:\/\//.test(f.url || "") ? el("a", { text: head, href: "#" }) : el("strong", { text: head });
+    if (title.tagName === "A") title.onclick = e => { e.preventDefault(); openUrl(f.url); };
+    return el("div", { class: "finding" }, title, el("span", { class: "when", text: f.at || "" }),
+      ...(VIA[f.via] ? [el("span", { class: "via", text: VIA[f.via] })] : []),
+      f.title ? el("div", { text: f.excerpt }) : "");
+  };
+  const findings = Object.entries(bySource).map(([s, fs]) => el("div", { class: "source" }, el("h4", { text: s }), ...fs.map(item)));
+  const listening = d.aliases ? ` · for ${JSON.parse(d.aliases).join(", ")} · swept `
+    + (d.last_swept ? d.last_swept.slice(0, 16).replace("T", " ") + " UTC" : "not yet") : "";
 
   document.getElementById("main").replaceChildren(
     el("header", {}, mascot(d.mood, 56), el("div", {}, el("h2", { text: d.topic }),
-      el("div", { class: "meta", text: `${MOODS[d.mood]} · opened ${d.created.slice(0, 16).replace("T", " ")} UTC` }))),
+      el("div", { class: "meta", text: `${MOODS[d.mood]} · opened ${d.created.slice(0, 16).replace("T", " ")} UTC${listening}` }))),
     ...(d.brief ? [el("h3", { text: "Brief" }), el("div", { class: "brief", text: d.brief })] : []),
     el("h3", { text: "Coverage" }), coverage,
     el("h3", { text: "Findings" }), ...(findings.length ? findings : [el("p", { class: "empty", text: "None yet." })]),
+    ...(d.candidates.length ? [el("h3", { text: `Unsorted (${d.candidates.length})` }),
+      el("p", { class: "meta", text: "Search hits that didn't name the topic outright. A classifier sorts them, or you do." }),
+      ...d.candidates.map(item)] : []),
     ...(d.calls.length ? [el("h3", { text: `Calls (${d.calls.length})` }),
       el("div", { class: "calls" }, ...d.calls.map(c => el("div", {},
         el("span", { class: "when", text: c.at.slice(11, 19) }), el("code", { text: c.tool.replace(/^mcp__/, "") }))))] : []));

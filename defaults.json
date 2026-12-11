@@ -20,6 +20,17 @@
                 }
               ]
             }
+          ],
+          "PostToolUse": [
+            {
+              "matcher": "mcp__.*",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "pentagon.py hook"
+                }
+              ]
+            }
           ]
         }
       }
@@ -37,6 +48,17 @@
           "PreToolUse": [
             {
               "matcher": "mcp__.*|Bash",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "pentagon.py hook"
+                }
+              ]
+            }
+          ],
+          "PostToolUse": [
+            {
+              "matcher": "mcp__.*",
               "hooks": [
                 {
                   "type": "command",
@@ -71,6 +93,11 @@
             {
               "command": "pentagon.py hook"
             }
+          ],
+          "afterMCPExecution": [
+            {
+              "command": "pentagon.py hook"
+            }
           ]
         }
       }
@@ -79,15 +106,27 @@
   "sources": {
     "slack": {
       "doc": "sources/slack.md",
-      "via": "mcp"
+      "via": "mcp",
+      "sweep": {
+        "module": "sources/slack.py",
+        "token": "SLACK_USER_TOKEN"
+      }
     },
     "notion": {
       "doc": "sources/notion.md",
-      "via": "mcp"
+      "via": "mcp",
+      "sweep": {
+        "module": "sources/notion.py",
+        "token": "NOTION_TOKEN"
+      }
     },
     "linear": {
       "doc": "sources/linear.md",
-      "via": "mcp"
+      "via": "mcp",
+      "sweep": {
+        "module": "sources/linear.py",
+        "token": "LINEAR_API_KEY"
+      }
     },
     "granola": {
       "doc": "sources/granola.md",
@@ -96,6 +135,63 @@
     "zoom": {
       "doc": "sources/zoom.md",
       "via": "mcp"
+    }
+  },
+  "prism": {
+    "every_minutes": 60,
+    "tick_minutes": 5,
+    "lookback_days": 7,
+    "budget": {
+      "items_per_sweep": 500,
+      "classify_items_per_day": 200,
+      "unsorted_ttl_days": 14
+    }
+  },
+  "classifiers": {
+    "claude": {
+      "module": "classifiers/command.py",
+      "requires": {
+        "cmd": [
+          "claude"
+        ]
+      },
+      "command": [
+        "claude",
+        "-p",
+        "--restricted",
+        "--tools",
+        "",
+        "--model",
+        "haiku"
+      ]
+    },
+    "codex": {
+      "module": "classifiers/command.py",
+      "requires": {
+        "cmd": [
+          "codex"
+        ]
+      },
+      "command": [
+        "codex",
+        "exec",
+        "--sandbox",
+        "read-only",
+        "-"
+      ]
+    },
+    "ollama": {
+      "module": "classifiers/command.py",
+      "requires": {
+        "cmd": [
+          "ollama"
+        ]
+      },
+      "command": [
+        "ollama",
+        "run",
+        "llama3.2"
+      ]
     }
   }
 }

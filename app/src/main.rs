@@ -44,19 +44,22 @@ fn query(con: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<V
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
-/// Each dossier with its counts and mood. `last` is its latest write: a finding, a gap, or an MCP call from a
-/// session that wrote to it. Moods, first match wins: working (written in the last 2 minutes), failed (no brief
-/// and idle 15 minutes: the canvass stopped), waiting (no brief yet), gaps (briefed, some source had nothing), done.
-const DOSSIERS: &str = "with s as (select d.*, \
+/// Each dossier with its counts, prism watch and mood. `last` is its latest write: a finding, a gap, or an MCP call
+/// from a session that wrote to it. Moods, first match wins: working (written in the last 2 minutes), listening
+/// (prism follows it), failed (no brief and idle 15 minutes: the canvass stopped), waiting (no brief yet), gaps
+/// (briefed, some source had nothing), done.
+const DOSSIERS: &str = "with s as (select d.*, w.aliases, w.last_swept, \
     (select count(*) from findings where dossier = d.id) findings, \
     (select count(*) from gaps where dossier = d.id) gaps, \
+    (select count(*) from candidates where dossier = d.id and classified is null) unsorted, \
     (select max(t) from (select added t from findings where dossier = d.id \
        union all select added from gaps where dossier = d.id \
        union all select c.at from calls c join links l on l.session = c.session \
                  where l.dossier = d.id and c.at >= d.created)) last \
-  from dossiers d) \
+  from dossiers d left join watches w on w.dossier = d.id) \
   select *, case \
     when julianday('now') - julianday(last) < 2.0 / 1440 then 'working' \
+    when aliases is not null then 'listening' \
     when brief is null and julianday('now') - julianday(coalesce(last, created)) >= 15.0 / 1440 then 'failed' \
     when brief is null then 'waiting' \
     when gaps > 0 then 'gaps' else 'done' end mood \
@@ -72,6 +75,8 @@ fn load_dossier(path: &PathBuf, id: i64) -> Result<Value, String> {
     let mut d = query(&con, &format!("{DOSSIERS} where id = ?"), [id])?.pop().ok_or(format!("no dossier {id}"))?;
     d["findings"] = json!(query(&con, "select * from findings where dossier = ? order by source, coalesce(at, added) desc", [id])?);
     d["gaps"] = json!(query(&con, "select * from gaps where dossier = ? order by source", [id])?);
+    d["candidates"] = json!(query(&con, "select * from candidates where dossier = ? and classified is null \
+                                         order by coalesce(at, added) desc", [id])?);
     let calls = "select c.tool, c.input, c.at from calls c join links l on l.session = c.session \
                  where l.dossier = ?1 and c.at >= ?2 order by c.at";
     d["calls"] = json!(query(&con, calls, rusqlite::params![id, d["created"].as_str()])?);
@@ -158,12 +163,21 @@ mod tests {
             (new("slow source", 5, true, false, false), "waiting"),
             (new("briefed with gaps", 60, true, true, true), "gaps"),
             (new("briefed", 60, true, false, true), "done"),
+            (new("followed", 60, true, false, false), "listening"),
         ];
+        let followed = &cases[6].0;
+        py(&["prism", "follow", followed, "--alias", "acme"]);
+        let con = Connection::open(home.join("pentagon.db")).unwrap();
+        con.execute("insert into candidates (dossier, source, url, excerpt, added) values (?, 'slack', 'https://x/9', 'maybe', '2026-12-11')",
+                    [followed]).unwrap();
         let moods: std::collections::HashMap<String, Value> = list_dossiers(&home.join("pentagon.db")).unwrap().into_iter()
             .map(|d| (d["id"].to_string(), d["mood"].clone())).collect();
-        for (id, mood) in cases {
-            assert_eq!(moods[&id], mood, "dossier {id}");
+        for (id, mood) in &cases {
+            assert_eq!(moods[id], *mood, "dossier {id}");
         }
+        let d = load_dossier(&home.join("pentagon.db"), followed.parse().unwrap()).unwrap();
+        assert_eq!((d["aliases"].clone(), d["unsorted"].clone()), (json!(r#"["acme"]"#), json!(1)));
+        assert_eq!(d["candidates"][0]["url"], "https://x/9");
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

@@ -4,18 +4,23 @@
   pentagon.py dossier new TOPIC | list | show ID [--json] | brief ID FILE
   pentagon.py finding add ID --source S --excerpt TEXT [--url U] [--title T] [--at WHEN]
   pentagon.py gap add ID --source S --reason TEXT
+  pentagon.py prism follow ID [--alias A ...] [--every MIN] | unfollow ID | list
+  pentagon.py prism sweep [--estimate] | classify [--estimate] | run | install | uninstall
   pentagon.py install | doctor | config
-  pentagon.py hook          (run by the agent host before each tool call, payload on stdin)
+  pentagon.py hook          (run by the agent host around each tool call, payload on stdin)
 """
 import argparse
+import importlib.util
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
 import sqlite3
+import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -24,17 +29,24 @@ HOME = Path(os.environ.get("PENTAGON_HOME", "~/.pentagon")).expanduser()
 SCHEMA = """
 create table if not exists dossiers (id integer primary key, topic text not null, created text not null, brief text);
 create table if not exists findings (id integer primary key, dossier integer not null references dossiers(id),
-  source text not null, title text, url text, excerpt text not null, at text, added text not null);
+  source text not null, title text, url text, excerpt text not null, at text, added text not null, via text);
 create table if not exists gaps (id integer primary key, dossier integer not null references dossiers(id),
   source text not null, reason text not null, added text not null);
 create table if not exists calls (id integer primary key, session text not null, tool text not null, input text, at text not null);
 create table if not exists links (session text not null, dossier integer not null, primary key (session, dossier));
+create table if not exists watches (dossier integer primary key references dossiers(id), aliases text not null,
+  every integer not null, since text not null, last_swept text);
+create table if not exists cursors (dossier integer not null, source text not null, at text not null, primary key (dossier, source));
+create table if not exists candidates (id integer primary key, dossier integer not null references dossiers(id),
+  source text not null, title text, url text, excerpt text not null, at text, added text not null, classified text, relevant integer);
 """
 WRITES = re.compile(r"\b(?:finding add|gap add|dossier brief)\s+(\d+)\b")
+URL = re.compile(r"https?://[^\s\"'<>)\]]+")
+LABEL = "com.casthewiz.pentagon.prism"
 
 
-def now():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+def now(minus=timedelta()):
+    return (datetime.now(timezone.utc) - minus).isoformat(timespec="seconds")
 
 
 def db():
@@ -42,6 +54,8 @@ def db():
     con = sqlite3.connect(HOME / "pentagon.db")
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    if "via" not in {r[1] for r in con.execute("pragma table_info(findings)")}:  # databases from before prism
+        con.execute("alter table findings add column via text")
     return con
 
 
@@ -73,9 +87,17 @@ def load():
     return cfg
 
 
+def secret(name):
+    """An environment variable, or on macOS the keychain item `pentagon`/NAME, which launchd runs can read too."""
+    if os.environ.get(name) or sys.platform != "darwin":
+        return os.environ.get(name)
+    r = subprocess.run(["security", "find-generic-password", "-s", "pentagon", "-a", name, "-w"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
 def missing(entry):
     req = entry.get("requires", {})
-    return ([e for e in req.get("env", []) if not os.environ.get(e)]
+    return ([e for e in req.get("env", []) if not secret(e)]
             + [c for c in req.get("cmd", []) if not shutil.which(c)]
             + [f for f in req.get("file", []) if not Path(f).expanduser().exists()])
 
@@ -126,12 +148,18 @@ def cmd_dossier(a):
 
 
 def cmd_finding(a):
+    """Record a finding. One prism already filed at the same URL becomes this one, so a canvass doesn't repeat it."""
     con = db()
     dossier(con, a.id)
-    cur = con.execute("insert into findings (dossier, source, title, url, excerpt, at, added) values (?, ?, ?, ?, ?, ?, ?)",
-                      (a.id, a.source, a.title, a.url, a.excerpt, a.at, now()))
+    filed = con.execute("select id from findings where dossier = ? and url = ? and via is not null", (a.id, a.url)).fetchone()
+    if filed:
+        con.execute("update findings set source = ?, title = ?, excerpt = ?, at = ?, added = ?, via = null where id = ?",
+                    (a.source, a.title, a.excerpt, a.at, now(), filed["id"]))
+    else:
+        filed = {"id": con.execute("insert into findings (dossier, source, title, url, excerpt, at, added) values (?, ?, ?, ?, ?, ?, ?)",
+                                   (a.id, a.source, a.title, a.url, a.excerpt, a.at, now())).lastrowid}
     con.commit()
-    print(cur.lastrowid)
+    print(filed["id"])
 
 
 def cmd_gap(a):
@@ -142,9 +170,10 @@ def cmd_gap(a):
 
 
 def cmd_hook(a):
-    """Log MCP calls, and which dossiers a session writes to, so a dossier shows every call behind it.
-    Claude Code and Codex send session_id and tool_name; Grok Build sends conversation_id, and its
-    beforeMCPExecution names the server apart. Never blocks the agent."""
+    """Before an MCP call: log it, and which dossiers the session writes to, so a dossier shows every call behind
+    it. After one: file what it returned about followed topics (ambient capture). Claude Code and Codex send
+    session_id, tool_name and tool_response; Grok Build sends conversation_id, names the server apart, and
+    returns result_json. Never blocks the agent."""
     h = {}
     try:
         h = json.load(sys.stdin)
@@ -153,10 +182,14 @@ def cmd_hook(a):
         if h.get("mcp_server_name"):
             tool = f"mcp__{h['mcp_server_name']}__{tool}"
         inp = h.get("tool_input") or {}
+        result = next((h[k] for k in ("tool_response", "result_json") if k in h), None)
         con = db()
         if sid and tool.startswith("mcp__"):
-            con.execute("insert into calls (session, tool, input, at) values (?, ?, ?, ?)",
-                        (sid, tool, json.dumps(inp)[:2000], now()))
+            if result is None:
+                con.execute("insert into calls (session, tool, input, at) values (?, ?, ?, ?)",
+                            (sid, tool, json.dumps(inp)[:2000], now()))
+            else:
+                ambient(con, sid, tool, result)
         command = h.get("command") or (inp.get("command") if isinstance(inp, dict) else "") or ""
         for id in WRITES.findall(str(command)) if sid else []:
             con.execute("insert or ignore into links (session, dossier) values (?, ?)", (sid, int(id)))
@@ -165,6 +198,82 @@ def cmd_hook(a):
         print(f"pentagon hook: {e}", file=sys.stderr)
     if isinstance(h, dict) and str(h.get("hook_event_name", "")).startswith("before"):
         print(json.dumps({"permission": "allow"}))  # Grok Build waits for a verdict
+
+
+def matcher(aliases):
+    """Any alias as a whole word (plural and possessive too), any case, longest first."""
+    words = "|".join(re.escape(a) for a in sorted(aliases, key=len, reverse=True))
+    return re.compile(rf"(?<!\w)(?:{words})(?:'?s|es)?(?!\w)", re.I)
+
+
+def window(text, m, width=160):
+    return " ".join(text[max(0, m.start() - width):m.end() + width].split())
+
+
+def flatten(x):
+    """Every string in a tool result, with JSON inside strings unpacked (MCP results nest it)."""
+    if isinstance(x, str):
+        if x.strip()[:1] in ("[", "{"):
+            try:
+                return flatten(json.loads(x))
+            except ValueError:
+                pass
+        return [x]
+    if isinstance(x, dict):
+        x = list(x.values())
+    return [t for v in x for t in flatten(v)] if isinstance(x, list) else []
+
+
+def source_of(sources, tool, url):
+    """The configured source a tool or URL belongs to (MCP server names are often ids), else the server name."""
+    hay = f"{tool} {url or ''}".lower()
+    return next((s for s in sources if s in hay), tool.split("__")[1] if tool.count("__") >= 2 else tool)
+
+
+def file_finding(con, dossier, f, via, dry=False):
+    """Add a finding unless the dossier has one at the same URL (or, uncited, with the same excerpt)."""
+    key = "url" if f.get("url") else "excerpt"
+    if con.execute(f"select 1 from findings where dossier = ? and {key} = ?", (dossier, f[key])).fetchone():
+        return False
+    if not dry:
+        con.execute("insert into findings (dossier, source, title, url, excerpt, at, added, via) values (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (dossier, f["source"], f.get("title"), f.get("url"), f["excerpt"], f.get("at"), now(), via))
+    return True
+
+
+def file_candidate(con, dossier, f, dry=False):
+    """Add a search hit the alias didn't literally match to the dossier's unsorted bin, once."""
+    if con.execute("select 1 from findings where dossier = ?1 and url = ?2 union all "
+                   "select 1 from candidates where dossier = ?1 and url = ?2", (dossier, f["url"])).fetchone():
+        return False
+    if not dry:
+        con.execute("insert into candidates (dossier, source, title, url, excerpt, at, added) values (?, ?, ?, ?, ?, ?, ?)",
+                    (dossier, f["source"], f.get("title"), f["url"], f["excerpt"], f.get("at"), now()))
+    return True
+
+
+def ambient(con, sid, tool, result):
+    """File each followed alias an MCP result names, cited with the URL nearest it, as an ambient finding.
+    Skips dossiers this session writes to itself: a canvass records its own findings."""
+    watches = con.execute("select dossier, aliases from watches where dossier not in "
+                          "(select dossier from links where session = ?)", (sid,)).fetchall()
+    text = "\n".join(flatten(result)) if watches else ""
+    if not text:
+        return
+    sources = load().get("sources", {})
+    urls = [(m.start(), m.group().rstrip(".,;:")) for m in URL.finditer(text)]
+    text = URL.sub(lambda m: " " * len(m.group()), text)  # an alias in a URL (acme.slack.com) isn't a mention
+    for w in watches:
+        cited = set()
+        for m in matcher(json.loads(w["aliases"])).finditer(text):
+            url = min(urls, key=lambda u: abs(u[0] - m.start()))[1] if urls else None
+            if url in cited:
+                continue
+            cited.add(url)
+            file_finding(con, w["dossier"], {"source": source_of(sources, tool, url), "url": url,
+                                             "excerpt": window(text, m)}, "ambient")
+            if len(cited) == 10:  # messy-bun: per-call cap so one huge result can't flood a dossier
+                break
 
 
 def ours(group):
@@ -241,7 +350,167 @@ def cmd_doctor(a):
     print("sources")
     for name, src in cfg["sources"].items():
         m = missing(src)
-        print(f"  {name:12} " + (f"missing {', '.join(m)}" if m else f"agent-confirm ({src['via']})" if src.get("via") else "ready"))
+        sweeps = "" if not src.get("sweep") else " · sweep " + ("ready" if secret(src["sweep"]["token"]) else f"needs {src['sweep']['token']}")
+        print(f"  {name:12} " + (f"missing {', '.join(m)}" if m else f"agent-confirm ({src['via']})" if src.get("via") else "ready") + sweeps)
+    print("classifiers")
+    for name, c in cfg.get("classifiers", {}).items():
+        m = missing(c)
+        print(f"  {name:12} " + (f"missing {', '.join(m)}" if m else "ready") + (" · in use" if name == cfg["prism"].get("classifier") else ""))
+    n = db().execute("select count(*) from watches").fetchone()[0]
+    print(f"prism\n  {n} followed · " + ("scheduled" if plist().exists() else "not scheduled (prism install)"))
+
+
+def module(path):
+    p = Path(path).expanduser()
+    spec = importlib.util.spec_from_file_location(p.stem, p if p.is_absolute() else ROOT / p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def cmd_prism(a):
+    {"follow": follow, "unfollow": unfollow, "list": watch_list, "sweep": sweep, "classify": classify,
+     "run": lambda a: (sweep(a), classify(a)), "install": schedule, "uninstall": unschedule}[a.action](a)
+
+
+def follow(a):
+    con = db()
+    d = dossier(con, a.arg)
+    every = a.every or load()["prism"]["every_minutes"]
+    con.execute("insert into watches (dossier, aliases, every, since) values (?, ?, ?, ?) on conflict (dossier) "
+                "do update set aliases = excluded.aliases, every = excluded.every",
+                (a.arg, json.dumps(a.alias or [d["topic"]]), every, now()))
+    con.commit()
+
+
+def unfollow(a):
+    con = db()
+    con.execute("delete from watches where dossier = ?", (a.arg,))
+    con.execute("delete from cursors where dossier = ?", (a.arg,))
+    con.commit()
+
+
+def watch_list(a):
+    for w in db().execute("select w.*, d.topic from watches w join dossiers d on d.id = w.dossier order by w.dossier"):
+        swept = (w["last_swept"] or "never")[:16].replace("T", " ")
+        print(f"{w['dossier']:>4}  every {w['every']:>4} min  swept {swept:16}  {w['topic']}: {', '.join(json.loads(w['aliases']))}")
+
+
+def sweep(a):
+    """Search each due watch's aliases in every source with a sweep module, from that source's cursor. A literal
+    alias match becomes a finding; any other hit goes to the dossier's unsorted bin. Stops at the item budget,
+    leaving the cursors it didn't reach, so the next sweep picks up there."""
+    cfg = load()
+    prism, con = cfg["prism"], db()
+    budget, used = prism["budget"]["items_per_sweep"], 0
+    if not a.estimate:
+        con.execute("delete from candidates where added < ?", (now(timedelta(days=prism["budget"]["unsorted_ttl_days"])),))
+        con.commit()
+    ready = {}
+    for name, src in cfg["sources"].items():
+        if src.get("sweep"):
+            token = secret(src["sweep"]["token"])
+            if token:
+                ready[name] = (module(src["sweep"]["module"]), token)
+            else:
+                print(f"{name}: skipped, no {src['sweep']['token']}")
+    due = con.execute("select w.*, d.topic from watches w join dossiers d on d.id = w.dossier where w.last_swept is null "
+                      "or julianday('now') - julianday(w.last_swept) >= w.every / 1440.0").fetchall()
+    for w in due:
+        aliases = json.loads(w["aliases"])
+        hit = matcher(aliases)
+        print(f"{w['topic']}")
+        for name, (mod, token) in ready.items():
+            if used >= budget:
+                return print(f"stopped at the {budget}-item budget (prism.budget.items_per_sweep); the rest waits for the next sweep")
+            cur = con.execute("select at from cursors where dossier = ? and source = ?", (w["dossier"], name)).fetchone()
+            since = cur["at"] if cur else now(timedelta(days=prism["lookback_days"]))
+            since = (datetime.fromisoformat(since) - timedelta(minutes=10)).isoformat(timespec="seconds")  # search indexes lag
+            started = now()
+            try:
+                items = mod.search(aliases, since, budget - used, token)
+            except Exception as e:  # one source failing leaves its cursor for the next sweep
+                print(f"  {name}: failed, {e}", file=sys.stderr)
+                continue
+            used += len(items)
+            found = unsorted = 0
+            for it in items:  # modules return whole texts; findings keep the words around the match
+                m = hit.search(it["excerpt"])
+                it = {**it, "source": name, "excerpt": window(it["excerpt"], m) if m else it["excerpt"][:320]}
+                if m or hit.search(it.get("title") or ""):
+                    found += file_finding(con, w["dossier"], it, "sweep", a.estimate)
+                elif it.get("url"):
+                    unsorted += file_candidate(con, w["dossier"], it, a.estimate)
+            print(f"  {name}: {len(items)} hits, {found} new findings, {unsorted} unsorted")
+            if not a.estimate:  # a source's hits and its cursor land together
+                con.execute("insert into cursors values (?, ?, ?) on conflict do update set at = excluded.at", (w["dossier"], name, started))
+                con.commit()
+        if not a.estimate:
+            con.execute("update watches set last_swept = ? where dossier = ?", (now(), w["dossier"]))
+            con.commit()
+    if a.estimate:
+        pending = con.execute("select count(*) from candidates where classified is null").fetchone()[0]
+        print(f"estimate only, nothing written; {pending} unsorted waiting for a classifier")
+
+
+def classify(a):
+    """Ask the configured classifier whether each unsorted hit is really about its dossier's topic, within the daily
+    budget. Yes becomes a finding; no stays out of sight until the unsorted bin expires."""
+    cfg = load()
+    name = cfg["prism"].get("classifier")
+    if not name:
+        return print("no classifier set (prism.classifier in config): unsorted hits wait for you in the app")
+    c = cfg["classifiers"][name]
+    if missing(c):
+        return print(f"classifier {name}: missing {', '.join(missing(c))}")
+    con = db()
+    done = con.execute("select count(*) from candidates where classified >= date('now')").fetchone()[0]
+    left = cfg["prism"]["budget"]["classify_items_per_day"] - done
+    rows = [dict(r) for r in con.execute(
+        "select c.*, d.topic, w.aliases from candidates c join dossiers d on d.id = c.dossier "
+        "left join watches w on w.dossier = c.dossier where c.classified is null order by c.id limit ?", (max(left, 0),))]
+    if a.estimate:
+        return print(f"would classify {len(rows)} unsorted hits with {name} ({left} left of today's budget)")
+    classifier, size = module(c["module"]), c.get("batch", 25)
+    for i in range(0, len(rows), size):
+        batch = rows[i:i + size]
+        for r in batch:
+            r["aliases"] = json.loads(r["aliases"] or "[]")
+        try:
+            yes = classifier.classify(batch, c)
+        except Exception as e:
+            return print(f"classifier {name} failed, unsorted hits kept: {e}", file=sys.stderr)
+        for n, r in enumerate(batch, 1):
+            if n in yes:
+                file_finding(con, r["dossier"], r, "classify")
+            con.execute("update candidates set classified = ?, relevant = ? where id = ?", (now(), int(n in yes), r["id"]))
+        con.commit()
+        print(f"classified {len(batch)}: {len(yes)} about their topic")
+
+
+def plist():
+    return Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
+
+
+def schedule(a):
+    """Run `prism run` from launchd every few minutes; each watch's own interval decides whether it's due."""
+    if sys.platform != "darwin":
+        sys.exit("prism install schedules with launchd (macOS); elsewhere run `pentagon.py prism run` from cron")
+    unschedule(a)
+    plist().parent.mkdir(parents=True, exist_ok=True)
+    plist().write_bytes(plistlib.dumps({
+        "Label": LABEL, "ProgramArguments": [sys.executable, str(ROOT / "pentagon.py"), "prism", "run"],
+        "StartInterval": load()["prism"]["tick_minutes"] * 60, "RunAtLoad": True,
+        "EnvironmentVariables": {"PENTAGON_HOME": str(HOME), "PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+        "StandardOutPath": str(HOME / "prism.log"), "StandardErrorPath": str(HOME / "prism.log")}))
+    subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist())], check=True)
+    print(f"prism sweeps every {load()['prism']['tick_minutes']} min → {HOME / 'prism.log'}")
+
+
+def unschedule(a):
+    if sys.platform == "darwin":
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
+    plist().unlink(missing_ok=True)
 
 
 def main():
@@ -268,6 +537,13 @@ def main():
     g.add_argument("--source", required=True)
     g.add_argument("--reason", required=True)
     g.set_defaults(fn=cmd_gap)
+    w = sub.add_parser("prism", help="follow dossiers and keep them current")
+    w.add_argument("action", choices=["follow", "unfollow", "list", "sweep", "classify", "run", "install", "uninstall"])
+    w.add_argument("arg", nargs="?", type=int, help="dossier id for follow and unfollow")
+    w.add_argument("--alias", action="append", help="a name the topic goes by (repeat); default: the topic")
+    w.add_argument("--every", type=int, help="minutes between sweeps of this dossier")
+    w.add_argument("--estimate", action="store_true", help="count what a sweep or classify would do, write nothing")
+    w.set_defaults(fn=cmd_prism)
     sub.add_parser("install").set_defaults(fn=cmd_install)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
     sub.add_parser("hook").set_defaults(fn=cmd_hook)
@@ -275,6 +551,8 @@ def main():
     a = p.parse_args()
     if a.cmd == "dossier" and a.action != "list" and not a.arg:
         p.error(f"dossier {a.action} needs " + ("a topic" if a.action == "new" else "an id"))
+    if a.cmd == "prism" and a.action in ("follow", "unfollow") and a.arg is None:
+        p.error(f"prism {a.action} needs a dossier id")
     if a.cmd == "dossier" and a.action == "brief" and not a.file:
         p.error("dossier brief needs a file")
     a.fn(a)

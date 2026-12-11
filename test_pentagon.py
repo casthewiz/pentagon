@@ -1,5 +1,7 @@
+import importlib.util
 import json
 import os
+import sqlite3
 import re
 import subprocess
 import sys
@@ -11,10 +13,44 @@ ROOT = Path(__file__).resolve().parent
 SECTIONS = ["Handles", "Requires", "Search", "Record", "Gaps"]
 
 
+def load(path):
+    spec = importlib.util.spec_from_file_location(Path(path).stem, ROOT / path)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+FAKE_SOURCE = """
+import json, os
+def search(terms, since, limit, token):
+    assert token == "t0ken"
+    if os.environ.get("FAKE_FAIL"):
+        raise RuntimeError("down")
+    with open(os.environ["FAKE_LOG"], "a") as f:
+        f.write(json.dumps([terms, since, limit]) + "\\n")
+    return [{"title": "Acme rollout paused", "url": "https://x/1", "excerpt": "data fix first", "at": "2026-12-01"},
+            {"title": "infra sync", "url": "https://x/2", "excerpt": "the customer's migration", "at": "2026-12-01"},
+            {"title": "no link", "excerpt": "nothing", "at": "2026-12-01"}][:limit]
+"""
+
+
 class Pentagon(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.env = {**os.environ, "PENTAGON_HOME": str(self.tmp / "home"), "HOME": str(self.tmp)}
+        for k in ("SLACK_USER_TOKEN", "NOTION_TOKEN", "LINEAR_API_KEY"):
+            self.env.pop(k, None)
+
+    def project_config(self, cfg):
+        (self.tmp / ".pentagon").mkdir(exist_ok=True)
+        (self.tmp / ".pentagon" / "config.json").write_text(json.dumps(cfg))
+
+    def sql(self, q, *args):
+        con = sqlite3.connect(self.tmp / "home" / "pentagon.db")
+        rows = con.execute(q, args).fetchall()
+        con.commit()
+        con.close()
+        return rows
 
     def run_p(self, *args, ok=True):
         r = subprocess.run([sys.executable, str(ROOT / "pentagon.py"), *args], env=self.env, cwd=self.tmp,
@@ -96,7 +132,149 @@ class Pentagon(unittest.TestCase):
         self.assertEqual(len(pre), 2)
         self.assertEqual(pre[0], other)
         self.assertTrue(pre[1]["hooks"][0]["command"].endswith("pentagon.py hook"))
+        self.assertEqual(s["hooks"]["PostToolUse"][0]["matcher"], "mcp__.*")
         self.assertRegex(self.run_p("doctor").stdout, r"claude-code +linked · hooks installed")
+
+    def test_follow_match_and_migration(self):
+        (self.tmp / "home").mkdir()
+        con = sqlite3.connect(self.tmp / "home" / "pentagon.db")  # a database from before prism
+        con.executescript("create table dossiers (id integer primary key, topic text not null, created text not null, brief text);"
+                          "create table findings (id integer primary key, dossier integer not null, source text not null, title text,"
+                          " url text, excerpt text not null, at text, added text not null);"
+                          "insert into dossiers values (1, 'Acme', '2026-12-01', null);"
+                          "insert into findings values (1, 1, 'slack', null, 'https://x/0', 'old', null, '2026-12-01');")
+        con.close()
+        self.run_p("prism", "follow", "1", "--alias", "Acme", "--alias", "ACME Corp", "--every", "30")
+        self.run_p("prism", "follow", "1", "--alias", "Acme")  # again: updates, doesn't duplicate
+        self.assertEqual(self.sql("select excerpt, via from findings"), [("old", None)])
+        self.assertRegex(self.run_p("prism", "list").stdout, r"1  every +60 min  swept never +Acme: Acme")
+        self.run_p("prism", "unfollow", "1")
+        self.assertEqual(self.run_p("prism", "list").stdout, "")
+        self.assertIn("needs a dossier id", self.run_p("prism", "follow", ok=False).stderr)
+        p = load("pentagon.py")
+        m = p.matcher(["Acme", "Acme Corp"])
+        self.assertEqual(m.search("re: ACME CORP rollout").group(), "ACME CORP")
+        self.assertEqual([x.group() for x in m.finditer("Acme's plan, two Acmes")], ["Acme's", "Acmes"])
+        self.assertIsNone(m.search("acmeville"))
+        self.assertIsNone(m.search("subacme"))
+        text = "x" * 400 + " the acme rollout " + "y" * 400
+        self.assertEqual(p.window(text, m.search(text), 5), "the acme roll")
+        self.assertEqual(len(p.window(text, m.search(text), 160)), 160 + len("acme") + 160)
+
+    def test_hook_files_ambient_findings(self):
+        a = self.run_p("dossier", "new", "Acme").stdout.strip()
+        b = self.run_p("dossier", "new", "Globex").stdout.strip()
+        self.run_p("prism", "follow", a, "--alias", "Acme")
+        self.run_p("prism", "follow", b, "--alias", "Globex")
+        body = json.dumps({"messages": [{"text": "Acme rollout paused", "permalink": "https://acme.slack.com/archives/C1/p1"},
+                                        {"text": "unrelated", "permalink": "https://acme.slack.com/archives/C1/p2"}]})
+        post = {"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "mcp__03cd__slack_search",
+                "tool_input": {}, "tool_response": [{"type": "text", "text": body}]}
+        self.assertEqual(self.hook(post).returncode, 0)
+        self.hook(post)  # the same result twice: one finding
+        self.assertEqual(self.sql("select dossier, source, url, via from findings"),
+                         [(int(a), "slack", "https://acme.slack.com/archives/C1/p1", "ambient")])
+        self.assertEqual(self.sql("select count(*) from calls"), [(0,)])  # results aren't calls
+        # a session canvassing Globex records its own findings, so its results aren't filed there
+        self.hook({"session_id": "s2", "tool_name": "Bash", "tool_input": {"command": f"pentagon.py finding add {b} --source x"}})
+        self.hook({**post, "session_id": "s2", "tool_response": "Globex signed, see https://notion.so/p"})
+        self.assertEqual(self.sql("select count(*) from findings where dossier = ?", int(b)), [(0,)])
+        r = self.hook({"conversation_id": "s3", "hook_event_name": "afterMCPExecution", "mcp_server_name": "notion",
+                       "tool_name": "search", "tool_input": "{}", "result_json": "Globex signed, uncited"})
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(self.sql("select source, url, excerpt from findings where dossier = ?", int(b)),
+                         [("notion", None, "Globex signed, uncited")])
+        self.assertEqual(self.hook({**post, "tool_response": {"deep": [1, None, "{not json"]}}).returncode, 0)
+        # a canvass recording the same link takes over the ambient finding rather than repeating it
+        self.run_p("finding", "add", a, "--source", "slack", "--url", "https://acme.slack.com/archives/C1/p1", "--excerpt", "paused, per Dana")
+        self.assertEqual(self.sql("select excerpt, via from findings where dossier = ?", int(a)), [("paused, per Dana", None)])
+
+    def sweep_config(self, **budget):
+        (self.tmp / "fake.py").write_text(FAKE_SOURCE)
+        self.env.update(FAKE_TOKEN="t0ken", FAKE_LOG=str(self.tmp / "log"))
+        self.project_config({"sources": {"slack": {"sweep": None}, "notion": {"sweep": None}, "linear": {"sweep": None},
+                                         "fake": {"doc": "x.md", "sweep": {"module": str(self.tmp / "fake.py"), "token": "FAKE_TOKEN"}}},
+                             "prism": {"budget": budget}})
+
+    def test_sweep(self):
+        self.sweep_config()
+        a = self.run_p("dossier", "new", "Acme").stdout.strip()
+        self.run_p("prism", "follow", a, "--alias", "acme")
+        self.run_p("prism", "sweep", "--estimate")
+        self.assertEqual(self.sql("select count(*) from findings union all select count(*) from candidates union all "
+                                  "select count(*) from cursors"), [(0,), (0,), (0,)])
+        out = self.run_p("prism", "sweep").stdout
+        self.assertIn("fake: 3 hits, 1 new findings, 1 unsorted", out)
+        self.assertEqual(self.sql("select url, via from findings"), [("https://x/1", "sweep")])
+        self.assertEqual(self.sql("select url from candidates"), [("https://x/2",)])
+        cursor = self.sql("select at from cursors")[0][0]
+        terms, since, limit = json.loads((self.tmp / "log").read_text().splitlines()[-1])
+        self.assertEqual((terms, limit), (["acme"], 500))
+        self.assertLess(since, cursor)  # first sweep looks back lookback_days
+        self.assertNotIn("fake", self.run_p("prism", "sweep").stdout)  # not due again for an hour
+        self.sql("update watches set last_swept = null")
+        self.sql("insert into candidates (dossier, source, url, excerpt, added) values (?, 'fake', 'https://x/old', 'x', '2020-01-01')", int(a))
+        self.env["FAKE_FAIL"] = "1"
+        self.assertIn("fake: failed, down", self.run_p("prism", "sweep").stderr)
+        self.assertEqual(self.sql("select at from cursors")[0][0], cursor)  # kept for the next sweep
+        self.assertEqual(self.sql("select url from candidates"), [("https://x/2",)])  # expired one purged
+
+    def test_sweep_budget(self):
+        self.sweep_config(items_per_sweep=3)
+        a = self.run_p("dossier", "new", "Acme").stdout.strip()
+        b = self.run_p("dossier", "new", "Beta").stdout.strip()
+        self.run_p("prism", "follow", a, "--alias", "acme")
+        self.run_p("prism", "follow", b, "--alias", "beta")
+        self.assertIn("stopped at the 3-item budget", self.run_p("prism", "sweep").stdout)
+        self.assertEqual(self.sql("select dossier from cursors"), [(int(a),)])
+        self.assertEqual(self.sql("select dossier from watches where last_swept is null"), [(int(b),)])
+        self.assertIn("Beta", self.run_p("prism", "sweep").stdout)  # picks up where it stopped
+
+    def test_classify(self):
+        self.sweep_config(classify_items_per_day=2)
+        a = self.run_p("dossier", "new", "Acme").stdout.strip()
+        self.run_p("prism", "follow", a, "--alias", "acme")
+        for n in range(3):
+            self.sql("insert into candidates (dossier, source, url, excerpt, added) values (?, 'fake', ?, 'x', datetime('now'))",
+                     int(a), f"https://x/c{n}")
+        self.assertIn("no classifier set", self.run_p("prism", "classify").stdout)
+        reply = "Sure, here you go:\n```json\n[1]\n```"
+        self.project_config({"prism": {"classifier": "echo", "budget": {"classify_items_per_day": 2}},
+                             "classifiers": {"echo": {"module": "classifiers/command.py", "batch": 1,
+                                                      "command": [sys.executable, "-c", f"import sys; sys.stdin.read(); print({reply!r})"]}}})
+        self.assertIn("would classify 2", self.run_p("prism", "classify", "--estimate").stdout)
+        self.run_p("prism", "classify")
+        self.assertEqual(self.sql("select url, via from findings"), [("https://x/c0", "classify"), ("https://x/c1", "classify")])
+        self.assertEqual(self.sql("select count(*) from candidates where classified is null"), [(1,)])  # over today's budget
+        self.assertRegex(self.run_p("doctor").stdout, r"echo +ready · in use")
+        c = load("classifiers/command.py")
+        self.assertIn("1. Topic: Acme (also called acme)\n   fake: t excerpt",
+                      c.prompt([{"topic": "Acme", "aliases": ["acme"], "source": "fake", "title": "t", "excerpt": "excerpt"}]))
+        self.assertEqual(c.parse("[3] then [1, 2]"), {1, 2})
+        with self.assertRaises(ValueError):
+            c.parse("I can't tell")
+
+    def test_sweep_modules_parse_their_apis(self):
+        linear = load("sources/linear.py").parse({"data": {
+            "issues": {"nodes": [{"identifier": "ENG-1", "title": "Acme", "url": "https://linear.app/x/issue/ENG-1",
+                                  "updatedAt": "2026-12-10T00:00:00.000Z", "description": None}]},
+            "comments": {"nodes": [{"body": "acme slipped", "url": "https://linear.app/x/issue/ENG-1#comment-1",
+                                    "updatedAt": "2026-12-11T00:00:00.000Z", "issue": {"identifier": "ENG-1", "title": "Acme"}}]}}})
+        self.assertEqual([(i["title"], i["excerpt"]) for i in linear], [("ENG-1 Acme", "Acme"), ("ENG-1 Acme (comment)", "acme slipped")])
+        with self.assertRaises(RuntimeError):
+            load("sources/linear.py").parse({"errors": [{"message": "auth"}]})
+        slack = load("sources/slack.py").parse({"ok": True, "messages": {"matches": [
+            {"ts": "1765411200.000100", "text": "acme paused", "permalink": "https://a.slack.com/archives/C1/p1",
+             "channel": {"name": "eng"}, "username": "dana"}]}})
+        self.assertEqual(slack, [{"title": "#eng · dana", "url": "https://a.slack.com/archives/C1/p1", "excerpt": "acme paused",
+                                  "at": "2025-12-11T00:00:00+00:00"}])
+        with self.assertRaises(RuntimeError):
+            load("sources/slack.py").parse({"ok": False, "error": "missing_scope"})
+        notion = load("sources/notion.py").parse({"results": [
+            {"url": "https://notion.so/a", "last_edited_time": "2026-12-11T10:00:00.000Z",
+             "properties": {"Name": {"type": "title", "title": [{"plain_text": "Acme plan"}]}}},
+            {"url": "https://notion.so/b", "last_edited_time": "2026-11-01T10:00:00.000Z", "properties": {}}]}, "2026-12-01")
+        self.assertEqual([(n["title"], n["url"]) for n in notion], [("Acme plan", "https://notion.so/a")])
 
     def test_sources_follow_contract(self):
         sources = json.loads((ROOT / "defaults.json").read_text())["sources"]

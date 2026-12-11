@@ -61,3 +61,11 @@ both. End with the gaps, so the reader knows what wasn't checked.
 
 Give the user the brief and the dossier id. They can open it in the pentagon
 app or with `dossier show`.
+
+Then offer to keep it current: prism can follow the dossier, filing new
+mentions from scheduled source sweeps and from what agents fetch anyway. If
+they want that, ask which names the topic goes by and follow it:
+
+```bash
+python3 $P prism follow <id> --alias "Acme" --alias "Acme Corp"
+```
