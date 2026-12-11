@@ -1,0 +1,101 @@
+{
+  "hosts": {
+    "claude-code": {
+      "requires": {
+        "file": [
+          "~/.claude"
+        ]
+      },
+      "skills": "~/.claude/skills",
+      "hooks": {
+        "settings": "~/.claude/settings.json",
+        "events": {
+          "PreToolUse": [
+            {
+              "matcher": "mcp__.*|Bash",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "pentagon.py hook"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "codex": {
+      "requires": {
+        "file": [
+          "~/.codex"
+        ]
+      },
+      "skills": "~/.codex/skills",
+      "hooks": {
+        "settings": "~/.codex/hooks.json",
+        "events": {
+          "PreToolUse": [
+            {
+              "matcher": "mcp__.*|Bash",
+              "hooks": [
+                {
+                  "type": "command",
+                  "command": "pentagon.py hook"
+                }
+              ]
+            }
+          ]
+        },
+        "note": "Codex runs it once you trust it: open Codex and run /hooks"
+      }
+    },
+    "grok-build": {
+      "requires": {
+        "file": [
+          "~/.cursor"
+        ]
+      },
+      "skills": "~/.cursor/skills",
+      "hooks": {
+        "settings": "~/.cursor/hooks.json",
+        "init": {
+          "version": 1
+        },
+        "events": {
+          "beforeMCPExecution": [
+            {
+              "command": "pentagon.py hook"
+            }
+          ],
+          "beforeShellExecution": [
+            {
+              "command": "pentagon.py hook"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "sources": {
+    "slack": {
+      "doc": "sources/slack.md",
+      "via": "mcp"
+    },
+    "notion": {
+      "doc": "sources/notion.md",
+      "via": "mcp"
+    },
+    "linear": {
+      "doc": "sources/linear.md",
+      "via": "mcp"
+    },
+    "granola": {
+      "doc": "sources/granola.md",
+      "via": "mcp"
+    },
+    "zoom": {
+      "doc": "sources/zoom.md",
+      "via": "mcp"
+    }
+  }
+}
