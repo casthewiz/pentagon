@@ -276,6 +276,48 @@ class Pentagon(unittest.TestCase):
             {"url": "https://notion.so/b", "last_edited_time": "2026-11-01T10:00:00.000Z", "properties": {}}]}, "2026-12-01")
         self.assertEqual([(n["title"], n["url"]) for n in notion], [("Acme plan", "https://notion.so/a")])
 
+    def test_git_hooks_rebuild_the_app_when_main_changes_it(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        g = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=repo, env=self.env,
+                                      check=True, capture_output=True)
+        (repo / "pentagon.py").write_text(  # stands in for the real build: marks it ran, records the commit like app_build
+            "import os, pathlib, subprocess, sys; pathlib.Path(sys.argv[0]).with_name('built').write_text(' '.join(sys.argv[1:]));"
+            "pathlib.Path(os.environ['PENTAGON_HOME'], 'app-commit').write_text(subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True))")
+        (repo / "app").mkdir()
+        (repo / "app/ui.html").write_text("v1")
+        g("init", "-q", "-b", "main")
+        g("add", "-A")
+        g("commit", "-qm", "one")
+        (self.tmp / "home").mkdir()
+        (self.tmp / "home/app-commit").write_text(subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True))
+        (repo / ".git/hooks/post-rewrite").write_text("#!/bin/sh\necho mine\n")
+        p = load("pentagon.py")
+        p.install_git_hooks(repo)
+        self.assertEqual((repo / ".git/hooks/post-rewrite").read_text(), "#!/bin/sh\necho mine\n")  # not ours: left alone
+        self.assertFalse(p.git_hooks_installed(repo))
+        built = repo / "built"
+        def merged(branch, path, text):
+            g("checkout", "-qb", branch)
+            (repo / path).write_text(text)
+            g("add", "-A")
+            g("commit", "-qm", branch)
+            g("checkout", "-q", "main")
+            built.unlink(missing_ok=True)
+            g("merge", "-q", branch)
+            for _ in range(50):  # the hook builds in the background
+                if built.exists():
+                    return built.read_text()
+                subprocess.run(["sleep", "0.1"])
+        self.assertIsNone(merged("docs", "README.md", "x"))  # app/ untouched
+        self.assertEqual(merged("ui", "app/ui.html", "v2"), "app build")
+        built.unlink()
+        g("checkout", "-q", "docs")  # not the default branch
+        g("checkout", "-q", "-b", "other", "ui")
+        g("checkout", "-q", "main")  # back on main, already built from it
+        subprocess.run(["sleep", "0.5"])
+        self.assertFalse(built.exists())
+
     def test_sources_follow_contract(self):
         sources = json.loads((ROOT / "defaults.json").read_text())["sources"]
         docs = {p.name for p in (ROOT / "sources").glob("*.md")} - {"CONTRACT.md"}

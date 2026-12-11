@@ -6,10 +6,12 @@
   pentagon.py gap add ID --source S --reason TEXT
   pentagon.py prism follow ID [--alias A ...] [--every MIN] | unfollow ID | list
   pentagon.py prism sweep [--estimate] | classify [--estimate] | run | install | uninstall
+  pentagon.py app build | install | uninstall
   pentagon.py install | doctor | config
   pentagon.py hook          (run by the agent host around each tool call, payload on stdin)
 """
 import argparse
+import fcntl
 import importlib.util
 import json
 import os
@@ -43,6 +45,18 @@ create table if not exists candidates (id integer primary key, dossier integer n
 WRITES = re.compile(r"\b(?:finding add|gap add|dossier brief)\s+(\d+)\b")
 URL = re.compile(r"https?://[^\s\"'<>)\]]+")
 LABEL = "com.casthewiz.pentagon.prism"
+APP = Path("/Applications/Pentagon.app")
+GIT_HOOKS = ("post-merge", "post-checkout", "post-rewrite")
+GIT_HOOK = """#!/bin/sh
+# pentagon: on the default branch, rebuild /Applications/Pentagon.app in the background when app/ differs from
+# the commit it was last built from
+base=$(git symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null); base=${base#origin/}
+[ "$(git symbolic-ref -q HEAD)" = "refs/heads/${base:-main}" ] || exit 0
+home="${PENTAGON_HOME:-$HOME/.pentagon}"
+git diff --quiet "$(cat "$home/app-commit" 2>/dev/null)" HEAD -- app 2>/dev/null && exit 0
+log="$home/app-build.log"; mkdir -p "$home"
+nohup PYTHON "$(git rev-parse --show-toplevel)/pentagon.py" app build >> "$log" 2>&1 &
+"""
 
 
 def now(minus=timedelta()):
@@ -356,6 +370,11 @@ def cmd_doctor(a):
     for name, c in cfg.get("classifiers", {}).items():
         m = missing(c)
         print(f"  {name:12} " + (f"missing {', '.join(m)}" if m else "ready") + (" · in use" if name == cfg["prism"].get("classifier") else ""))
+    built = (HOME / "app-commit").read_text().strip() if (HOME / "app-commit").exists() else ""
+    head = git("rev-parse", "HEAD")
+    print("app\n  " + (f"not in {APP.parent} (app install)" if not APP.exists() else
+                       f"built from {built[:7] or 'an unknown commit'}" + ("" if built == head else f", checkout at {head[:7]} (app build)"))
+          + (" · rebuilds on pull" if git_hooks_installed(ROOT) else " · no auto-rebuild (app install)"))
     n = db().execute("select count(*) from watches").fetchone()[0]
     print(f"prism\n  {n} followed · " + ("scheduled" if plist().exists() else "not scheduled (prism install)"))
 
@@ -513,6 +532,82 @@ def unschedule(a):
     plist().unlink(missing_ok=True)
 
 
+def git(*args, cwd=ROOT):
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True).stdout.strip()
+
+
+def git_hooks_dir(repo):
+    return Path(repo) / git("rev-parse", "--git-path", "hooks", cwd=repo)
+
+
+def cmd_app(a):
+    {"build": app_build, "install": app_install, "uninstall": app_uninstall}[a.action](a)
+
+
+def app_build(a):
+    """Build Pentagon.app from this checkout and put it in /Applications, reopening it if it was open. One build at a
+    time: a pull can fire two hooks, and the second finds the app already built."""
+    HOME.mkdir(parents=True, exist_ok=True)
+    lock = open(HOME / "app-build.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    head = git("rev-parse", "HEAD")
+    current = APP.exists() and (HOME / "app-commit").exists() and (HOME / "app-commit").read_text().strip() == head
+    if current and not git("status", "--porcelain", "--", "app"):
+        return print(f"{now()} {APP} is already at {head[:7]}")
+    print(f"{now()} building Pentagon.app at {head[:7]}", flush=True)
+    env = {**os.environ, "PATH": f"{Path.home() / '.cargo/bin'}:{os.environ.get('PATH', '')}"}  # git GUIs and launchd lack it
+    subprocess.run(["cargo", "tauri", "build", "--bundles", "app"], cwd=ROOT / "app", env=env, check=True)
+    running = subprocess.run(["pgrep", "-x", "pentagon-app"], capture_output=True).returncode == 0
+    if running:
+        subprocess.run(["osascript", "-e", 'quit app "Pentagon"'], capture_output=True)
+        for _ in range(50):
+            if subprocess.run(["pgrep", "-x", "pentagon-app"], capture_output=True).returncode:
+                break
+            subprocess.run(["sleep", "0.1"])
+    new = APP.with_name("Pentagon.app.new")
+    shutil.rmtree(new, ignore_errors=True)
+    subprocess.run(["ditto", str(ROOT / "app/target/release/bundle/macos/Pentagon.app"), str(new)], check=True)
+    shutil.rmtree(APP, ignore_errors=True)
+    new.rename(APP)
+    (HOME / "app-commit").write_text(head)
+    if running:
+        subprocess.run(["open", str(APP)])
+    print(f"{now()} {APP} is at {head[:7]}" + (", reopened" if running else ""))
+
+
+def install_git_hooks(repo):
+    """Add pentagon's rebuild hook to the repo's git hooks, leaving any hook that isn't pentagon's alone."""
+    hooks = git_hooks_dir(repo)
+    hooks.mkdir(parents=True, exist_ok=True)
+    for name in GIT_HOOKS:
+        path = hooks / name
+        if path.exists() and not our_git_hook(path):
+            print(f"  skipped {path}: a hook that isn't pentagon's is there; call `pentagon.py app build` from it")
+            continue
+        path.write_text(GIT_HOOK.replace("PYTHON", shlex.quote(sys.executable)))
+        path.chmod(0o755)
+
+
+def our_git_hook(path):
+    return "# pentagon:" in path.read_text()
+
+
+def git_hooks_installed(repo):
+    return all(p.exists() and our_git_hook(p) for p in (git_hooks_dir(repo) / n for n in GIT_HOOKS))
+
+
+def app_install(a):
+    install_git_hooks(ROOT)
+    print(f"Pentagon.app rebuilds when {ROOT}'s default branch picks up changes to app/ (log: {HOME / 'app-build.log'})")
+    app_build(a)
+
+
+def app_uninstall(a):
+    for p in (git_hooks_dir(ROOT) / n for n in GIT_HOOKS):
+        if p.exists() and our_git_hook(p):
+            p.unlink()
+
+
 def main():
     p = argparse.ArgumentParser(prog="pentagon.py", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -544,6 +639,9 @@ def main():
     w.add_argument("--every", type=int, help="minutes between sweeps of this dossier")
     w.add_argument("--estimate", action="store_true", help="count what a sweep or classify would do, write nothing")
     w.set_defaults(fn=cmd_prism)
+    ap = sub.add_parser("app", help="the desktop app in /Applications")
+    ap.add_argument("action", choices=["build", "install", "uninstall"])
+    ap.set_defaults(fn=cmd_app)
     sub.add_parser("install").set_defaults(fn=cmd_install)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
     sub.add_parser("hook").set_defaults(fn=cmd_hook)

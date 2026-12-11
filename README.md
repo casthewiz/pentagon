@@ -89,6 +89,7 @@ with `/hooks`.
 | `prism follow ID [--alias A ...] [--every MIN]` / `unfollow ID` / `list` | Follows a dossier / stops / lists what's followed |
 | `prism sweep` / `classify` / `run [--estimate]` | Sweeps due dossiers / sorts unsorted hits / both |
 | `prism install` / `uninstall` | Schedules `prism run` with launchd / stops it |
+| `app install` / `build` / `uninstall` | Builds the app into `/Applications` and rebuilds it on pull / rebuilds now / stops rebuilding |
 | `install` | Links the skills and hooks into every agent host it finds |
 | `doctor` / `config` | Shows hosts, sources, classifiers and prism / prints the merged config |
 
@@ -119,9 +120,19 @@ Each dossier's pentagon shows its state, checked in this order:
 A write is a finding, a gap, or an MCP call the [hooks](#hooks) tied to the dossier.
 Findings prism filed say how they got there: a sweep, in passing, or classified.
 
+To put it in `/Applications` and keep it current:
+
 ```bash
-cd app && cargo run --release
+python3 pentagon.py app install
 ```
+
+That builds `Pentagon.app` from this checkout (it needs Rust and
+`cargo install tauri-cli --locked`) and adds git hooks: whenever the default
+branch picks up changes to `app/` (a pull, merge, rebase or checkout), the app
+rebuilds in the background, quits and reopens if it was open. The log is
+`~/.pentagon/app-build.log`; `app build` rebuilds by hand and `app uninstall`
+removes the hooks. A hook of your own already in place is left alone. To run
+it without installing, `cd app && cargo run --release`.
 
 ## Tests
 
