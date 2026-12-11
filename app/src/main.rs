@@ -44,29 +44,37 @@ fn query(con: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<V
     rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
 }
 
+/// Each dossier with its counts and mood. `last` is its latest write: a finding, a gap, or an MCP call from a
+/// session that wrote to it. Moods, first match wins: working (written in the last 2 minutes), failed (no brief
+/// and idle 15 minutes: the canvass stopped), waiting (no brief yet), gaps (briefed, some source had nothing), done.
+const DOSSIERS: &str = "with s as (select d.*, \
+    (select count(*) from findings where dossier = d.id) findings, \
+    (select count(*) from gaps where dossier = d.id) gaps, \
+    (select max(t) from (select added t from findings where dossier = d.id \
+       union all select added from gaps where dossier = d.id \
+       union all select c.at from calls c join links l on l.session = c.session \
+                 where l.dossier = d.id and c.at >= d.created)) last \
+  from dossiers d) \
+  select *, case \
+    when julianday('now') - julianday(last) < 2.0 / 1440 then 'working' \
+    when brief is null and julianday('now') - julianday(coalesce(last, created)) >= 15.0 / 1440 then 'failed' \
+    when brief is null then 'waiting' \
+    when gaps > 0 then 'gaps' else 'done' end mood \
+  from s";
+
 fn list_dossiers(path: &PathBuf) -> Result<Vec<Value>, String> {
     let Some(con) = open(path)? else { return Ok(vec![]) };
-    query(
-        &con,
-        "select d.id, d.topic, d.created, \
-           (select count(*) from findings where dossier = d.id) findings, \
-           (select count(*) from gaps where dossier = d.id) gaps, d.brief is not null briefed, \
-           (select max(t) from (select added t from findings where dossier = d.id \
-                                union all select added from gaps where dossier = d.id)) last \
-         from dossiers d order by d.id desc",
-        [],
-    )
+    query(&con, &format!("{DOSSIERS} order by id desc"), [])
 }
 
 fn load_dossier(path: &PathBuf, id: i64) -> Result<Value, String> {
     let con = open(path)?.ok_or("no dossiers yet")?;
-    let mut d = query(&con, "select * from dossiers where id = ?", [id])?.pop().ok_or(format!("no dossier {id}"))?;
+    let mut d = query(&con, &format!("{DOSSIERS} where id = ?"), [id])?.pop().ok_or(format!("no dossier {id}"))?;
     d["findings"] = json!(query(&con, "select * from findings where dossier = ? order by source, coalesce(at, added) desc", [id])?);
     d["gaps"] = json!(query(&con, "select * from gaps where dossier = ? order by source", [id])?);
-    // calls and links come with pentagon.py's hook; a db written before it has neither table yet
     let calls = "select c.tool, c.input, c.at from calls c join links l on l.session = c.session \
                  where l.dossier = ?1 and c.at >= ?2 order by c.at";
-    d["calls"] = json!(query(&con, calls, rusqlite::params![id, d["created"].as_str()]).unwrap_or_default());
+    d["calls"] = json!(query(&con, calls, rusqlite::params![id, d["created"].as_str()])?);
     Ok(d)
 }
 
@@ -124,6 +132,38 @@ mod tests {
         assert_eq!(d["gaps"][0]["reason"], "no Zoom MCP connected");
         assert_eq!(d["calls"][0]["tool"], "mcp__slack__search");
         assert!(load_dossier(&home.join("pentagon.db"), 999).unwrap_err().contains("no dossier 999"));
+
+        // one dossier per mood, aged by rewriting its timestamps
+        let brief = home.join("brief.md");
+        std::fs::write(&brief, "b").unwrap();
+        let ago = |table: &str, id: &str, minutes: i64| {
+            let con = Connection::open(home.join("pentagon.db")).unwrap();
+            let col = if table == "dossiers" { "created" } else { "added" };
+            let key = if table == "dossiers" { "id" } else { "dossier" };
+            con.execute(&format!("update {table} set {col} = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now', '-{minutes} minutes') \
+                                  where {key} = ?"), [id]).unwrap();
+        };
+        let new = |topic: &str, minutes: i64, finding: bool, gap: bool, briefed: bool| {
+            let id = py(&["dossier", "new", topic]);
+            if finding { py(&["finding", "add", &id, "--source", "slack", "--excerpt", "x"]); }
+            if gap { py(&["gap", "add", &id, "--source", "zoom", "--reason", "none"]); }
+            if briefed { py(&["dossier", "brief", &id, brief.to_str().unwrap()]); }
+            for t in ["dossiers", "findings", "gaps"] { ago(t, &id, minutes); }
+            id
+        };
+        let cases = [
+            (new("fresh", 0, true, false, false), "working"),
+            (new("stalled", 20, true, false, false), "failed"),
+            (new("never started", 20, false, false, false), "failed"),
+            (new("slow source", 5, true, false, false), "waiting"),
+            (new("briefed with gaps", 60, true, true, true), "gaps"),
+            (new("briefed", 60, true, false, true), "done"),
+        ];
+        let moods: std::collections::HashMap<String, Value> = list_dossiers(&home.join("pentagon.db")).unwrap().into_iter()
+            .map(|d| (d["id"].to_string(), d["mood"].clone())).collect();
+        for (id, mood) in cases {
+            assert_eq!(moods[&id], mood, "dossier {id}");
+        }
         std::fs::remove_dir_all(&home).unwrap();
     }
 }

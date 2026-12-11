@@ -62,9 +62,17 @@ source is a markdown doc and one config line; see the
 A desktop app (Tauri) shows every dossier: the brief, coverage by source with
 gaps called out, and the findings with links back to each source. It reads the
 same database and fills in live while a canvass runs.
-Each dossier's pentagon spins by state: fast on its Y axis while a canvass is
-writing to it, a slow tumble on X while it waits for a brief, a wobble on X
-once it's briefed with gaps, and an occasional flip once it's briefed with none.
+Each dossier's pentagon shows its state, checked in this order:
+
+| State | When | Pentagon |
+| --- | --- | --- |
+| Canvassing | written to in the last 2 minutes | spins fast on Y |
+| Failed | no brief, and nothing written for 15 minutes: the canvass stopped | stands still under a `!` |
+| Waiting | no brief yet | tumbles slowly on X |
+| Gaps | briefed, some source had nothing | wobbles on X |
+| Done | briefed, no gaps | flips now and then on Y |
+
+A write is a finding, a gap, or an MCP call the [hooks](#hooks) tied to the dossier.
 
 ```bash
 cd app && cargo run --release
