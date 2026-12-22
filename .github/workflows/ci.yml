@@ -11,16 +11,15 @@ concurrency:
 
 jobs:
   python:
-    name: Python ${{ matrix.python }}
+    name: Python 3.8 and newest
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        python: ["3.8", "3.x"]  # the oldest the README promises, and the newest
     steps:
       - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10  # setup-python has no 3.8 for this runner
+      - run: uv run --no-project --python 3.8 test_pentagon.py  # the oldest the README promises
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.x"
       - run: python test_pentagon.py
 
   macos:
