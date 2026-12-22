@@ -1,5 +1,6 @@
 """Notion sweep: pages edited since the cursor whose titles match an alias, via the search API with an internal
-integration token. Notion's API searches titles only, and only pages shared with the integration."""
+integration token. Notion's API searches titles only, and only pages shared with the integration, and can't filter
+by time, so it pages newest first back to the cursor."""
 import json
 import urllib.request
 
@@ -21,13 +22,19 @@ def parse(resp, since):
 def search(terms, since, limit, token):
     seen, items = set(), []
     for term in terms:
-        body = {"query": term, "page_size": min(limit, 100), "sort": {"direction": "descending", "timestamp": "last_edited_time"}}
-        req = urllib.request.Request("https://api.notion.com/v1/search", json.dumps(body).encode(),
-                                     {"Authorization": f"Bearer {token}", "Notion-Version": "2022-06-28",
-                                      "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            for it in parse(json.load(r), since):
+        body = {"query": term, "page_size": 100, "sort": {"direction": "descending", "timestamp": "last_edited_time"}}
+        while True:
+            req = urllib.request.Request("https://api.notion.com/v1/search", json.dumps(body).encode(),
+                                         {"Authorization": f"Bearer {token}", "Notion-Version": "2022-06-28",
+                                          "Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.load(r)
+            page = parse(resp, since)
+            for it in page:
                 if it["url"] not in seen:
                     seen.add(it["url"])
                     items.append(it)
-    return items[:limit]
+            if len(page) < len(resp["results"]) or not resp.get("has_more"):  # reached the cursor, or the end
+                break
+            body["start_cursor"] = resp["next_cursor"]
+    return items

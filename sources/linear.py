@@ -1,11 +1,11 @@
 """Linear sweep: issues and comments updated since the cursor whose text contains an alias, via the GraphQL API
-with a personal API key."""
+with a personal API key. Lists run newest first, so `last` takes the oldest."""
 import json
 import urllib.request
 
-QUERY = """query($issues: IssueFilter, $comments: CommentFilter, $first: Int) {
-  issues(filter: $issues, first: $first, orderBy: updatedAt) { nodes { identifier title url updatedAt description } }
-  comments(filter: $comments, first: $first, orderBy: updatedAt) { nodes { body url updatedAt issue { identifier title } } }
+QUERY = """query($issues: IssueFilter, $comments: CommentFilter, $last: Int) {
+  issues(filter: $issues, last: $last, orderBy: updatedAt) { nodes { identifier title url updatedAt description } }
+  comments(filter: $comments, last: $last, orderBy: updatedAt) { nodes { body url updatedAt issue { identifier title } } }
 }"""
 
 
@@ -21,10 +21,10 @@ def parse(resp):
 
 def search(terms, since, limit, token):
     contains = lambda field: [{field: {"containsIgnoreCase": t}} for t in terms]
-    variables = {"first": min(limit, 100),
+    variables = {"last": limit,
                  "issues": {"updatedAt": {"gte": since}, "or": contains("title") + contains("description")},
                  "comments": {"updatedAt": {"gte": since}, "or": contains("body")}}
     req = urllib.request.Request("https://api.linear.app/graphql", json.dumps({"query": QUERY, "variables": variables}).encode(),
                                  {"Authorization": token, "Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=30) as r:
-        return parse(json.load(r))[:limit]
+        return parse(json.load(r))

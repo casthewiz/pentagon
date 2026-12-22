@@ -24,6 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path(os.environ.get("PENTAGON_HOME", "~/.pentagon")).expanduser()
@@ -44,6 +45,7 @@ create table if not exists candidates (id integer primary key, dossier integer n
 """
 WRITES = re.compile(r"\b(?:finding add|gap add|dossier brief)\s+(\d+)\b")
 URL = re.compile(r"https?://[^\s\"'<>)\]]+")
+TRACKING = re.compile(r"(?:pvs|usp|utm_\w+)(?:=|$)", re.I)  # query params that don't change what a link points to
 LABEL = "com.casthewiz.pentagon.prism"
 APP = Path("/Applications/Pentagon.app")
 GIT_HOOKS = ("post-merge", "post-checkout", "post-rewrite")
@@ -163,7 +165,7 @@ def cmd_dossier(a):
 
 def cmd_finding(a):
     """Record a finding. One prism already filed at the same URL becomes this one, so a canvass doesn't repeat it."""
-    con = db()
+    con, a.url = db(), canon(a.url)
     dossier(con, a.id)
     filed = con.execute("select id from findings where dossier = ? and url = ? and via is not null", (a.id, a.url)).fetchone()
     if filed:
@@ -244,8 +246,17 @@ def source_of(sources, tool, url):
     return next((s for s in sources if s in hay), tool.split("__")[1] if tool.count("__") >= 2 else tool)
 
 
+def canon(url):
+    """The URL without tracking params, so one page filed under two variants dedupes."""
+    if not url:
+        return url
+    u = urlsplit(url)
+    return urlunsplit(u._replace(query="&".join(q for q in u.query.split("&") if q and not TRACKING.match(q))))
+
+
 def file_finding(con, dossier, f, via, dry=False):
     """Add a finding unless the dossier has one at the same URL (or, uncited, with the same excerpt)."""
+    f = {**f, "url": canon(f.get("url"))}
     key = "url" if f.get("url") else "excerpt"
     if con.execute(f"select 1 from findings where dossier = ? and {key} = ?", (dossier, f[key])).fetchone():
         return False
@@ -257,6 +268,7 @@ def file_finding(con, dossier, f, via, dry=False):
 
 def file_candidate(con, dossier, f, dry=False):
     """Add a search hit the alias didn't literally match to the dossier's unsorted bin, once."""
+    f = {**f, "url": canon(f["url"])}
     if con.execute("select 1 from findings where dossier = ?1 and url = ?2 union all "
                    "select 1 from candidates where dossier = ?1 and url = ?2", (dossier, f["url"])).fetchone():
         return False
@@ -418,7 +430,8 @@ def watch_list(a):
 def sweep(a):
     """Search each due watch's aliases in every source with a sweep module, from that source's cursor. A literal
     alias match becomes a finding; any other hit goes to the dossier's unsorted bin. Stops at the item budget,
-    leaving the cursors it didn't reach, so the next sweep picks up there."""
+    leaving the cursors it didn't reach, so the next sweep picks up there. A source that returns a full page has more:
+    its cursor moves only to the newest hit it returned (modules return the oldest hits first)."""
     cfg = load()
     prism, con = cfg["prism"], db()
     budget, used = prism["budget"]["items_per_sweep"], 0
@@ -444,10 +457,10 @@ def sweep(a):
                 return print(f"stopped at the {budget}-item budget (prism.budget.items_per_sweep); the rest waits for the next sweep")
             cur = con.execute("select at from cursors where dossier = ? and source = ?", (w["dossier"], name)).fetchone()
             since = cur["at"] if cur else now(timedelta(days=prism["lookback_days"]))
-            since = (datetime.fromisoformat(since) - timedelta(minutes=10)).isoformat(timespec="seconds")  # search indexes lag
-            started = now()
+            started = now(timedelta(minutes=10))  # search indexes lag: the next sweep looks at the last ten minutes again
+            limit = min(budget - used, 100)  # no source's API pages past 100, so a short page means nothing was left out
             try:
-                items = mod.search(aliases, since, budget - used, token)
+                items = sorted(mod.search(aliases, since, limit, token), key=lambda it: it["at"])[:limit]
             except Exception as e:  # one source failing leaves its cursor for the next sweep
                 print(f"  {name}: failed, {e}", file=sys.stderr)
                 continue
@@ -462,7 +475,8 @@ def sweep(a):
                     unsorted += file_candidate(con, w["dossier"], it, a.estimate)
             print(f"  {name}: {len(items)} hits, {found} new findings, {unsorted} unsorted")
             if not a.estimate:  # a source's hits and its cursor land together
-                con.execute("insert into cursors values (?, ?, ?) on conflict do update set at = excluded.at", (w["dossier"], name, started))
+                cursor = items[-1]["at"] if len(items) == limit else started
+                con.execute("insert into cursors values (?, ?, ?) on conflict do update set at = excluded.at", (w["dossier"], name, cursor))
                 con.commit()
         if not a.estimate:
             con.execute("update watches set last_swept = ? where dossier = ?", (now(), w["dossier"]))

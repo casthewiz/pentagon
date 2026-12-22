@@ -19,11 +19,19 @@ def search(terms, since, limit, token):
     after = (datetime.fromisoformat(since) - timedelta(days=1)).date()  # Slack's after: is a whole, exclusive day
     seen, items = set(), []
     for term in terms:  # search.messages has no OR, so one query per alias
-        q = urllib.parse.urlencode({"query": f'"{term}" after:{after}', "count": min(limit, 100), "sort": "timestamp"})
-        req = urllib.request.Request(f"https://slack.com/api/search.messages?{q}", headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            for it in parse(json.load(r)):
+        found, page = 0, 1
+        while True:  # oldest first; the day before since can fill pages, so page until limit hits since, or the end
+            q = urllib.parse.urlencode({"query": f'"{term}" after:{after}', "count": limit, "sort": "timestamp",
+                                        "sort_dir": "asc", "page": page})
+            req = urllib.request.Request(f"https://slack.com/api/search.messages?{q}", headers={"Authorization": f"Bearer {token}"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                resp = json.load(r)
+            for it in parse(resp):
                 if it["at"] >= since and it["url"] not in seen:
                     seen.add(it["url"])
                     items.append(it)
-    return items[:limit]
+                    found += 1
+            if found >= limit or page >= resp["messages"].get("paging", {}).get("pages", 1):
+                break
+            page += 1
+    return items
