@@ -1,0 +1,37 @@
+name: CI
+
+on: push  # every branch, so a PR's head is already checked; fork PRs would need pull_request too
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.8", "3.x"]  # the oldest the README promises, and the newest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python test_pentagon.py
+
+  macos:
+    name: macOS (app + Python)
+    runs-on: macos-latest  # where pentagon runs: keychain, launchd, Pentagon.app; Tauri needs no extra packages here
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - run: python3 test_pentagon.py
+      - run: cargo test --locked
+        working-directory: app
