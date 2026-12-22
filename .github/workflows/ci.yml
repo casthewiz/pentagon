@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10  # setup-python has no 3.8 for this runner
+      - uses: astral-sh/setup-uv@v10.4.2  # setup-python has no 3.8 for this runner
       - run: uv run --no-project --python 3.8 test_pentagon.py  # the oldest the README promises
       - uses: actions/setup-python@v7
         with:
