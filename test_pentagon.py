@@ -209,7 +209,7 @@ class Pentagon(unittest.TestCase):
         self.assertEqual(self.sql("select url from candidates"), [("https://x/2",)])
         cursor = self.sql("select at from cursors")[0][0]
         terms, since, limit = json.loads((self.tmp / "log").read_text().splitlines()[-1])
-        self.assertEqual((terms, limit), (["acme"], 500))
+        self.assertEqual((terms, limit), (["acme"], 100))  # no source pages past 100
         self.assertLess(since, cursor)  # first sweep looks back lookback_days
         self.assertNotIn("fake", self.run_p("prism", "sweep").stdout)  # not due again for an hour
         self.sql("update watches set last_swept = null")
@@ -229,6 +229,31 @@ class Pentagon(unittest.TestCase):
         self.assertEqual(self.sql("select dossier from cursors"), [(int(a),)])
         self.assertEqual(self.sql("select dossier from watches where last_swept is null"), [(int(b),)])
         self.assertIn("Beta", self.run_p("prism", "sweep").stdout)  # picks up where it stopped
+
+    def test_sweep_resumes_a_cut_off_source(self):
+        self.sweep_config(items_per_sweep=2)
+        (self.tmp / "fake.py").write_text(
+            "def search(terms, since, limit, token):\n"
+            "    hits = [{'title': f'acme {n}', 'url': f'https://x/{n}', 'excerpt': 'acme', 'at': f'2026-12-2{n}T00:00:00+00:00'}"
+            " for n in (2, 1, 0)]\n"
+            "    return sorted([h for h in hits if h['at'] >= since], key=lambda h: h['at'])[:limit]\n")
+        a = self.run_p("dossier", "new", "Acme").stdout.strip()
+        self.run_p("prism", "follow", a, "--alias", "acme")
+        self.run_p("prism", "sweep")
+        self.sql("update watches set last_swept = null")
+        self.run_p("prism", "sweep")
+        self.assertEqual(self.sql("select url from findings order by url"), [("https://x/0",), ("https://x/1",), ("https://x/2",)])
+
+    def test_tracking_params_dont_duplicate_findings(self):
+        a = self.run_p("dossier", "new", "Acme").stdout.strip()
+        self.run_p("prism", "follow", a, "--alias", "Acme")
+        self.hook({"session_id": "s1", "hook_event_name": "PostToolUse", "tool_name": "mcp__n__fetch", "tool_input": {},
+                   "tool_response": "Acme page https://app.notion.com/p/abc?pvs=204 and later Acme https://app.notion.com/p/abc"})
+        self.run_p("finding", "add", a, "--source", "slack", "--url", "https://a.slack.com/archives/C1/p1?thread_ts=1&utm_source=x",
+                   "--excerpt", "reply")
+        self.run_p("finding", "add", a, "--source", "slack", "--url", "https://a.slack.com/archives/C1/p1", "--excerpt", "parent")
+        self.assertEqual(self.sql("select url from findings order by id"), [
+            ("https://app.notion.com/p/abc",), ("https://a.slack.com/archives/C1/p1?thread_ts=1",), ("https://a.slack.com/archives/C1/p1",)])
 
     def test_classify(self):
         self.sweep_config(classify_items_per_day=2)

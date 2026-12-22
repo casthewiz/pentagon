@@ -56,8 +56,9 @@ defines one function:
 
 ```python
 def search(terms, since, limit, token):
-    """Hits for any of terms (a topic's aliases) since an ISO time, at most limit,
-    each {"title", "url", "excerpt", "at"}, where excerpt is the whole text."""
+    """Hits for any of terms (a topic's aliases) since an ISO time, each {"title", "url",
+    "excerpt", "at"}, where excerpt is the whole text. When there are more than limit,
+    return the oldest: prism keeps the oldest limit and resumes after the newest it kept."""
 ```
 
 Raise on failure: the sweep keeps that source's cursor and tries again next
