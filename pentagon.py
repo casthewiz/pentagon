@@ -2,7 +2,9 @@
 """pentagon: gather intelligence on a topic from every source an agent can reach, into cited dossiers.
 
   pentagon.py dossier new TOPIC | list | show ID [--json] | brief ID FILE
-  pentagon.py output add ID FILE [--name NAME] [--format markdown|html|text]
+  pentagon.py output add ID FILE [--name NAME] [--format markdown|html|text] [--structure S]
+  pentagon.py output check ID NAME | published ID NAME URL | unpublished ID NAME
+  pentagon.py structure list [--json]
   pentagon.py finding add ID --source S --excerpt TEXT [--url U] [--title T] [--at WHEN]
   pentagon.py gap add ID --source S --reason TEXT
   pentagon.py prism follow ID [--alias A ...] [--every MIN] | unfollow ID | list
@@ -44,11 +46,22 @@ create table if not exists cursors (dossier integer not null, source text not nu
 create table if not exists candidates (id integer primary key, dossier integer not null references dossiers(id),
   source text not null, title text, url text, excerpt text not null, at text, added text not null, classified text, relevant integer);
 create table if not exists outputs (dossier integer not null references dossiers(id), name text not null, format text not null,
-  body text not null, added text not null, primary key (dossier, name));
+  body text not null, added text not null, structure text, primary key (dossier, name));
+create table if not exists published (dossier integer not null references dossiers(id), output text not null, url text not null,
+  at text not null, primary key (dossier, output));
 """
 # an output's format is declared or read off its extension, never guessed from its contents; the app has a viewer for each
 FORMATS = ("markdown", "html", "text")
 EXTENSIONS = {"": "markdown", ".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html", ".txt": "text"}
+# where a structure's section labels can sit (structures/CONTRACT.md): a heading, a toggle's title, a table row's first cell, a bold lead-in
+LABEL_AT = re.compile(r"""
+    ^[ \t]*(?P<hashes>\#{1,6})[ ]+(?P<heading>.+)$
+  | ^[ \t]*<toggle(?:[^>\n]*heading="h(?P<level>\d)")?[^>\n]*>\s*(?P<toggle>.+)$
+  | ^[ \t]*\|(?P<cell>[^|\n]*)\|(?P<cells>.*)$
+  | <tr[^>]*>\s*<td[^>]*>(?P<td>(?s:.*?))</td>(?P<tds>(?s:.*?))</tr>
+  | ^[ \t]*(?:(?:[-*+]|\d+\.)[ \t]+)?(?:\*\*|<b>)(?P<bold>.+?)(?:\*\*|</b>)
+""", re.M | re.X)
+ABSENT = "Not in the dossier"  # what a section says when no finding covers it; one a person fills says "Waiting on <who>"
 WRITES = re.compile(r"\b(?:finding add|gap add|output add|dossier brief)\s+(\d+)\b")
 URL = re.compile(r"https?://[^\s\"'<>)\]]+")
 TRACKING = re.compile(r"(?:pvs|usp|utm_\w+)(?:=|$)", re.I)  # query params that don't change what a link points to
@@ -78,11 +91,13 @@ def db():
     con.executescript(SCHEMA)
     if "via" not in {r[1] for r in con.execute("pragma table_info(findings)")}:  # databases from before prism
         con.execute("alter table findings add column via text")
+    if "structure" not in {r[1] for r in con.execute("pragma table_info(outputs)")}:  # and from before structures
+        con.execute("alter table outputs add column structure text")
     # briefs from before outputs lived in dossiers.brief, which stays as it was and is no longer written
     old = ("from dossiers d where brief is not null and not exists "
            "(select 1 from outputs where dossier = d.id and name = 'brief')")
     if con.execute(f"select 1 {old}").fetchone():
-        con.execute(f"insert or ignore into outputs select id, 'brief', 'markdown', brief, created {old}")
+        con.execute(f"insert or ignore into outputs (dossier, name, format, body, added) select id, 'brief', 'markdown', brief, created {old}")
         con.commit()
     return con
 
@@ -145,7 +160,8 @@ def cmd_dossier(a):
         return add_output(con, a.arg, a.file, "brief", a.format)
     d = dict(dossier(con, a.arg))
     d["outputs"] = [dict(r) for r in con.execute(
-        "select name, format, body, added from outputs where dossier = ? order by name <> 'brief', name", (a.arg,))]
+        "select name, format, body, added, structure, (select url from published where dossier = o.dossier and output = o.name) published "
+        "from outputs o where dossier = ? order by name <> 'brief', name", (a.arg,))]
     d["brief"] = next((o["body"] for o in d["outputs"] if o["name"] == "brief"), None)
     d["findings"] = [dict(r) for r in con.execute("select * from findings where dossier = ? order by source, id", (a.arg,))]
     d["gaps"] = [dict(r) for r in con.execute("select * from gaps where dossier = ? order by source", (a.arg,))]
@@ -171,7 +187,7 @@ def cmd_dossier(a):
     if others:
         print("\n## Outputs\n")
         for o in others:
-            print(f"- {o['name']} ({o['format']})")
+            print(f"- {o['name']} ({o['structure'] or o['format']})" + (f": {o['published']}" if o["published"] else ""))
     if d["gaps"]:
         print("\n## Gaps\n")
         for g in d["gaps"]:
@@ -180,25 +196,223 @@ def cmd_dossier(a):
         print(f"\n## Calls\n\n{len(d['calls'])} MCP calls: " + ", ".join(sorted({c['tool'] for c in d['calls']})))
 
 
-def add_output(con, id, file, name, format):
+def add_output(con, id, file, name, format, structure=None):
     """Attach a file to the dossier as the output of that name, replacing the one it had."""
     dossier(con, id)
     file = Path(file)
     format = format or EXTENSIONS.get(file.suffix.lower())
     if not format:
         sys.exit(f"no format for {file.suffix} files: pass --format {'|'.join(FORMATS)}")
-    con.execute("insert or replace into outputs values (?, ?, ?, ?, ?)", (id, name, format, file.read_text(encoding="utf-8"), now()))
+    if structure:
+        if name == "brief":
+            sys.exit("the brief stays neutral, so other structures can be written from it: give this output another --name")
+        if format != "markdown":
+            sys.exit(f"only markdown can follow a structure, not {format}")
+        read_structure(structure)
+    con.execute("insert or replace into outputs (dossier, name, format, body, added, structure) values (?, ?, ?, ?, ?, ?)",
+                (id, name, format, file.read_text(encoding="utf-8"), now(), structure))
     con.commit()
 
 
 def cmd_output(a):
-    add_output(db(), a.id, a.file, a.name or Path(a.file).name, a.format)
+    con = db()
+    if a.action == "add":
+        return add_output(con, a.id, a.target, a.name or Path(a.target).name, a.format, a.structure)
+    dossier(con, a.id)
+    out = con.execute("select * from outputs where dossier = ? and name = ?", (a.id, a.target)).fetchone()
+    if not out:
+        sys.exit(f"dossier {a.id} has no output named {a.target}")
+    if a.action == "published":
+        return publish(con, a.id, a.target, a.url)
+    if a.action == "unpublished":
+        con.execute("delete from published where dossier = ? and output = ?", (a.id, a.target))
+        return con.commit()
+    if not out["structure"]:
+        sys.exit(f"{a.target} follows no structure: add it again with --structure")
+    problems = check_output(con, read_structure(out["structure"]), out)
+    if problems:
+        sys.exit("\n".join(problems))
+    print(f"{a.target} follows {out['structure']}")
+
+
+def check_output(con, s, out):
+    urls = {r["url"] for r in con.execute("select url from findings where dossier = ? and url is not null", (out["dossier"],))}
+    return check(s, out["body"], urls)
+
+
+def publish(con, id, name, url):
+    """Record the page an output was published to. An output has one, so publishing it again updates that page.
+    What prism filed from it goes: the dossier can't be evidence for itself."""
+    if not URL.fullmatch(url):
+        sys.exit(f"{url} is not a URL")
+    old = con.execute("select url from published where dossier = ? and output = ?", (id, name)).fetchone()
+    if old and page(old["url"]) != page(url):
+        sys.exit(f"{name} is already published at {old['url']}: update that page, or withdraw it with `output unpublished`")
+    con.execute("insert or replace into published values (?, ?, ?, ?)", (id, name, old["url"] if old else canon(url), now()))
+    for table, prisms in (("findings", "via is not null"), ("candidates", "1")):
+        ours = [(r["id"],) for r in con.execute(f"select id, url from {table} where dossier = ? and {prisms}", (id,)) if page(r["url"]) == page(url)]
+        con.executemany(f"delete from {table} where id = ?", ours)
+    con.commit()
+
+
+def plain(text):
+    """Text as compared: no tags or emphasis, straight quotes, single spaces, any case."""
+    text = re.sub(r"</?[a-zA-Z][^>]*>|[*`\\]", "", text).translate({0x2018: "'", 0x2019: "'", 0x201c: '"', 0x201d: '"'})
+    return " ".join(text.split()).casefold()
+
+
+def label(text):
+    return plain(text).rstrip(": ")
+
+
+def labels(text):
+    """Every place a section label can sit, in order: its label, heading level (7 when it isn't one), and where it
+    starts, its content starts, and that must end."""
+    text = re.sub(r"^```.*?^```", lambda m: re.sub(r"[^\n]", " ", m.group()), text, flags=re.M | re.S)  # code isn't structure
+    found = []
+    props = re.match(r"(?:[^\n:#<|*][^\n:]*:.*(?:\n|$))+", text)  # database properties: `Name: value` lines before anything else
+    for m in re.finditer(r"^([^\n:]+):(.*)$", props.group() if props else "", re.M):
+        found.append((label(m[1]), 7, m.start(), m.start(2), m.end()))
+    for m in LABEL_AT.finditer(text, props.end() if props else 0):
+        row = "cells" if m["cells"] is not None else "tds" if m["tds"] is not None else None
+        name = label(m["heading"] or m["toggle"] or m["cell"] or m["td"] or m["bold"] or "")
+        if name:
+            found.append((name, len(m["hashes"] or "") or int(m["level"] or 7), m.start(), m.start(row) if row else m.end(),
+                          m.end() if row else len(text)))
+    return found
+
+
+def align(sections, found):
+    """The most sections that can be matched to labels in order, as {section index: label index}. So one that's missing
+    or moved doesn't throw off the ones after it, even where a label repeats."""
+    n, m = len(sections), len(found)
+    best = [[0] * (m + 1) for _ in range(n + 1)]
+    same = [[label(s) == f[0] for f in found] for s, _ in sections]
+    for i in reversed(range(n)):
+        for j in reversed(range(m)):
+            best[i][j] = 1 + best[i + 1][j + 1] if same[i][j] else max(best[i + 1][j], best[i][j + 1])
+    i = j = 0
+    at = {}
+    while i < n and j < m:
+        if same[i][j]:
+            at[i] = j
+            i, j = i + 1, j + 1
+        elif best[i + 1][j] >= best[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return at
+
+
+def misplaced(sections, found, at):
+    spare = {f[0] for j, f in enumerate(found) if j not in at.values()}
+    return [f"{'out of order' if label(s) in spare else 'missing'}: {s}" for i, (s, _) in enumerate(sections) if i not in at]
+
+
+def cells(row):
+    return [c.strip() for c in row.strip().strip("|").split("|")]
+
+
+def parse_structure(text):
+    """A structure file as its origin, capture date, sections [(label, who fills it)] and template, with what's wrong with it."""
+    head, _, template = text.partition("\n## Template\n")
+    parts = dict(re.findall(r"^## (\w+)\n(.*?)(?=^## |\Z)", head, re.M | re.S))
+    facts = dict(re.findall(r"^- (origin|captured): *(\S.*)$", parts.get("From", ""), re.M))
+    rows = [cells(r) for r in re.findall(r"^\|.*$", parts.get("Sections", ""), re.M)][2:]
+    problems = [f"no {k} under From" for k in ("origin", "captured") if k not in facts]
+    problems += [f"nothing under {k}" for k, v in (("Sections", rows), ("Publish", parts.get("Publish", "").strip()),
+                                                   ("Template", template.strip())) if not v]
+    problems += [f"no one fills {r[0]}" for r in rows if len(r) < 2 or not r[1]]
+    s = {**facts, "sections": [(r[0], r[1]) for r in rows if len(r) > 1], "template": template.strip()}
+    if not problems:
+        found = labels(s["template"])
+        problems = [f"{p} (in the template)" for p in misplaced(s["sections"], found, align(s["sections"], found))]
+    return s, problems
+
+
+def structure_files():
+    return {p.stem: p for p in sorted((HOME / "structures").glob("*.md"))}
+
+
+def read_structure(name):
+    files = structure_files()
+    if name not in files:
+        sys.exit(f"no structure {name} in {HOME / 'structures'}" + (f": there's {', '.join(files)}" if files else ""))
+    s, problems = parse_structure(files[name].read_text(encoding="utf-8"))
+    if problems:
+        sys.exit(f"structure {name} isn't valid: " + "; ".join(problems))
+    return s
+
+
+def structures(con):
+    """Every structure, with the outputs that follow it: by name, those whose file is gone included."""
+    all, valid = {}, {}
+    for name, path in structure_files().items():
+        s, problems = parse_structure(path.read_text(encoding="utf-8"))
+        all[name] = {"name": name, "origin": s.get("origin"), "captured": s.get("captured"), "sections": s["sections"],
+                     "problems": problems, "outputs": []}
+        if not problems:
+            valid[name] = s
+    for o in con.execute("select o.*, d.topic, p.url published from outputs o join dossiers d on d.id = o.dossier left join published p "
+                         "on p.dossier = o.dossier and p.output = o.name where o.structure is not null order by o.dossier desc, o.name"):
+        s = all.setdefault(o["structure"], {"name": o["structure"], "origin": None, "captured": None, "sections": [],
+                                            "problems": ["its file is gone"], "outputs": []})
+        s["outputs"].append({**{k: o[k] for k in ("dossier", "topic", "name", "added", "published")},
+                             "problems": check_output(con, valid[s["name"]], o) if s["name"] in valid else None})  # None: nothing to check it against
+    return list(all.values())
+
+
+def cmd_structure(a):
+    if a.json:
+        return print(json.dumps(structures(db())))
+    bad = False
+    for name, path in structure_files().items():
+        s, problems = parse_structure(path.read_text(encoding="utf-8"))
+        bad = bad or bool(problems)
+        print(f"{name:16} {s.get('captured', '?'):10}  {s.get('origin', '?')}" + "".join(f"\n  {p}" for p in problems))
+    sys.exit(int(bad))
+
+
+def prompts(template):
+    """The template's own text: what isn't a label or a table's header, long enough not to turn up by chance."""
+    template = re.sub(r"^```(?s:.*?)^```|^\|.*\n(?=\|[ :|-]+$)", "", template, flags=re.M)
+    names = {f[0] for f in labels(template)}
+    lines = [c for line in template.splitlines() for c in (cells(line) if line.lstrip().startswith("|") else [line])]
+    lines = [plain(re.sub(r"^\s*(?:#+|[-*+>]|\d+\.)\s+", "", line)) for line in lines]
+    return [p for p in dict.fromkeys(lines) if len(p) >= 20 and p.rstrip(": ") not in names]
+
+
+def check(s, body, urls):
+    """What keeps an output from following its structure: sections missing or out of order, ones that neither cite a
+    finding nor say why not, the template's prompts, and links no finding has. A section someone else fills must say so,
+    and may keep its prompts for them."""
+    sections, found = s["sections"], labels(body)
+    at = align(sections, found)
+    problems, matched, theirs = misplaced(sections, found, at), set(at.values()), []
+    for i, j in at.items():
+        (name, who), (_, level, _, start, end) = sections[i], found[j]
+        end = min([end] + [f[2] for k, f in enumerate(found) if k > j and (k in matched or f[1] <= min(level, 6))])
+        text = body[start:end]
+        if who == "dossier" and not URL.search(text) and plain(ABSENT) not in plain(text):
+            problems.append(f"uncited: {name} (cite a finding, or say \"{ABSENT}\")")
+        elif who not in ("dossier", "nobody"):
+            theirs.append((start, end))
+            if plain(f"Waiting on {who}") not in plain(text):
+                problems.append(f"not ours to fill: {name} (say \"Waiting on {who}\")")
+    for start, end in reversed(sorted(theirs)):
+        body = body[:start] + "\n" + body[end:]
+    text = plain(body)
+    problems += [f"leftover prompt: {p}" for p in prompts(s["template"]) if p in text]
+    known = {page(u) for url in urls for u in links_in(url)}
+    return problems + [f"not a finding: {u}" for u in dict.fromkeys(links_in(body)) if page(u) not in known]
 
 
 def cmd_finding(a):
     """Record a finding. One prism already filed at the same URL becomes this one, so a canvass doesn't repeat it."""
     con, a.url = db(), canon(a.url)
     dossier(con, a.id)
+    if own(con, a.id, a.url):
+        sys.exit(f"{a.url} was published from this dossier, so it can't be evidence for it")
     filed = con.execute("select id from findings where dossier = ? and url = ? and via is not null", (a.id, a.url)).fetchone()
     if filed:
         con.execute("update findings set source = ?, title = ?, excerpt = ?, at = ?, added = ?, via = null where id = ?",
@@ -286,11 +500,27 @@ def canon(url):
     return urlunsplit(u._replace(query="&".join(q for q in u.query.split("&") if q and not TRACKING.match(q))))
 
 
+def links_in(text):
+    return [u.rstrip(".,;:") for u in URL.findall(text)]
+
+
+def page(url):
+    """What a URL points to, to compare by: a Notion page has several hosts and slugs but one id."""
+    u = urlsplit(url or "")
+    id = re.search(r"[0-9a-f]{32}$", u.path.replace("-", ""))
+    return id.group() if id and re.search(r"(?:^|\.)notion\.(?:so|com|site)$", u.netloc) else canon(url)
+
+
+def own(con, dossier, url):
+    """Whether the URL is where one of the dossier's outputs was published: citing it would be citing ourselves."""
+    return bool(url) and page(url) in {page(r["url"]) for r in con.execute("select url from published where dossier = ?", (dossier,))}
+
+
 def file_finding(con, dossier, f, via, dry=False):
     """Add a finding unless the dossier has one at the same URL (or, uncited, with the same excerpt)."""
     f = {**f, "url": canon(f.get("url"))}
     key = "url" if f.get("url") else "excerpt"
-    if con.execute(f"select 1 from findings where dossier = ? and {key} = ?", (dossier, f[key])).fetchone():
+    if own(con, dossier, f["url"]) or con.execute(f"select 1 from findings where dossier = ? and {key} = ?", (dossier, f[key])).fetchone():
         return False
     if not dry:
         con.execute("insert into findings (dossier, source, title, url, excerpt, at, added, via) values (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -301,8 +531,9 @@ def file_finding(con, dossier, f, via, dry=False):
 def file_candidate(con, dossier, f, dry=False):
     """Add a search hit the alias didn't literally match to the dossier's unsorted bin, once."""
     f = {**f, "url": canon(f["url"])}
-    if con.execute("select 1 from findings where dossier = ?1 and url = ?2 union all "
-                   "select 1 from candidates where dossier = ?1 and url = ?2", (dossier, f["url"])).fetchone():
+    if own(con, dossier, f["url"]) or con.execute(
+            "select 1 from findings where dossier = ?1 and url = ?2 union all "
+            "select 1 from candidates where dossier = ?1 and url = ?2", (dossier, f["url"])).fetchone():
         return False
     if not dry:
         con.execute("insert into candidates (dossier, source, title, url, excerpt, at, added) values (?, ?, ?, ?, ?, ?, ?)",
@@ -665,13 +896,19 @@ def main():
     d.add_argument("--format", choices=FORMATS, help="the brief's format; default: from its extension")
     d.add_argument("--json", action="store_true")
     d.set_defaults(fn=cmd_dossier)
-    o = sub.add_parser("output", help="attach a file to a dossier; the app shows it by its format")
-    o.add_argument("action", choices=["add"])
+    o = sub.add_parser("output", help="attach a file to a dossier, check it follows its structure, record where it was published")
+    o.add_argument("action", choices=["add", "check", "published", "unpublished"])
     o.add_argument("id", type=int)
-    o.add_argument("file")
+    o.add_argument("target", help="the file for add, the output's name otherwise")
+    o.add_argument("url", nargs="?", help="the page for published")
+    o.add_argument("--structure", help="the structure it follows, from `structure list`")
     o.add_argument("--name", help="default: the file's name; `brief` is the dossier's brief")
     o.add_argument("--format", choices=FORMATS, help="default: from the extension; none means markdown")
     o.set_defaults(fn=cmd_output)
+    st = sub.add_parser("structure", help="document structures in ~/.pentagon/structures (see structures/CONTRACT.md)")
+    st.add_argument("action", choices=["list"])
+    st.add_argument("--json", action="store_true", help="with their sections and the outputs that follow them")
+    st.set_defaults(fn=cmd_structure)
     f = sub.add_parser("finding")
     f.add_argument("action", choices=["add"])
     f.add_argument("id", type=int)
@@ -708,6 +945,8 @@ def main():
         p.error(f"prism {a.action} needs a dossier id")
     if a.cmd == "dossier" and a.action == "brief" and not a.file:
         p.error("dossier brief needs a file")
+    if a.cmd == "output" and (a.action == "published") != bool(a.url):
+        p.error("output published needs the page's URL" if not a.url else f"output {a.action} takes no URL")
     a.fn(a)
 
 

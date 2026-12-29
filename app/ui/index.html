@@ -67,15 +67,27 @@
   .via { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; margin-left: 6px; }
   header { display: flex; gap: 16px; align-items: center; }
   .empty { color: var(--muted); padding: 16px; }
+  nav #structures { display: block; border-bottom: 1px solid var(--line); }
+  .structure { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin-top: 14px; }
+  .structure h3 { all: unset; display: block; font-size: 16px; font-weight: 600; }
+  .structure a, .uses a { color: var(--bar); cursor: pointer; text-decoration: none; }
+  .go { all: unset; cursor: pointer; color: var(--bar); font-weight: 600; }
+  .go:hover, .go:focus-visible, .structure a:hover, .uses a:hover { text-decoration: underline; }
+  .uses { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: 10px; }
+  .uses th { font-size: 12px; font-weight: 400; color: var(--muted); text-align: left; }
+  .uses th, .uses td { padding: 6px 12px 6px 0; border-top: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+  .uses th:first-child { width: 40%; } .uses th:last-child { width: 90px; }
+  summary { cursor: pointer; }
+  details ul, details ol { margin: 6px 0 0; padding-left: 22px; }
 </style>
 </head>
 <body>
-<nav><h1>PENTAGON</h1><div id="list"></div></nav>
+<nav><h1>PENTAGON</h1><button id="structures">Structures</button><div id="list"></div></nav>
 <main id="main"><p class="empty">Pick a dossier, or start one with the pentagon-canvass skill.</p></main>
 <script>
 const { invoke } = window.__TAURI__.core;
 const openUrl = window.__TAURI__.opener.openUrl;
-let current = null, shown = "";
+let current = null, shown = ""; // current: the open dossier's id, or "structures"
 let output = null, view = null, tall = 0; // the output and view picked in the open dossier, and how tall its frame last was
 
 // Source text is untrusted: everything goes in through textContent, links only if http(s). Outputs render in frame().
@@ -151,6 +163,80 @@ function viewer(outputs) {
   return box;
 }
 
+// source text again: a link only if http(s), plain text otherwise
+function link(text, url) {
+  if (!/^https?:\/\//.test(url || "")) return el("span", { text });
+  const a = el("a", { text, href: "#" });
+  a.onclick = e => { e.preventDefault(); openUrl(url); };
+  return a;
+}
+
+function go(text, to, name = null) {
+  const b = el("button", { class: "go", text });
+  b.onclick = async () => {
+    open(to, name);
+    await refresh();
+    if (to === "structures") document.getElementById(`structure-${name}`)?.scrollIntoView();
+    else document.getElementById("main").scrollTop = 0;
+  };
+  return b;
+}
+
+// whether an output follows its structure, from pentagon.py's check; no list means there was nothing to check it against
+function verdict(problems) {
+  if (!problems) return el("span", { class: "gap", text: "Can't be checked" });
+  if (!problems.length) return el("span", { text: "Follows it" });
+  return el("details", {}, el("summary", { class: "gap", text: plural(problems.length, "problem") }),
+    el("ul", {}, ...problems.map(text => el("li", { text }))));
+}
+
+const uses = (first, rows) => el("table", { class: "uses" },
+  el("tr", {}, ...[first, "Output", "Check", "Published"].map(text => el("th", { text }))),
+  ...rows.map(cells => el("tr", {}, ...cells.map(c => el("td", {}, c)))));
+const published = o => o.published ? link("Open page", o.published) : el("span", { class: "meta", text: "Not yet" });
+
+function showStructures(all) {
+  const key = JSON.stringify(all);
+  if (key === shown) return;
+  shown = key;
+  const used = all.filter(s => s.outputs.length).length;
+  document.getElementById("main").replaceChildren(el("h2", { text: "Structures" }),
+    el("div", { class: "meta", text: all.length ? `${plural(all.length, "structure")} · ${used} in use` : "" }),
+    ...(all.length ? all.map(structure) : [el("p", { class: "empty", text: "None yet. Give your agent a template and ask it to capture it." })]));
+}
+
+function structure(s) {
+  const fills = {};
+  for (const [, who] of s.sections) fills[who] = (fills[who] ?? 0) + 1;
+  const who = w => w === "nobody" ? "fixed" : w === "dossier" ? "from the dossier" : `for ${w}`;
+  const dossiers = new Set(s.outputs.map(o => o.dossier)).size;
+  return el("section", { class: "structure", id: `structure-${s.name}` },
+    el("h3", { text: s.name }),
+    el("div", { class: "meta" }, dossiers ? `Used by ${plural(dossiers, "dossier")}` : "Not used yet",
+      s.captured ? ` · captured ${s.captured}` : "", ...(s.origin ? [" from ", link(s.origin, s.origin)] : [])),
+    ...s.problems.map(text => el("div", { class: "gap", text })),
+    ...(s.sections.length ? [el("details", {},
+      el("summary", { text: `${plural(s.sections.length, "section")}: ` + Object.entries(fills).map(([w, n]) => `${n} ${who(w)}`).join(", ") }),
+      el("ol", {}, ...s.sections.map(([name, w]) => el("li", { text: `${name} ` }, el("span", { class: "meta", text: who(w) })))))] : []),
+    ...(s.outputs.length ? [uses("Dossier", s.outputs.map(o => [go(o.topic, o.dossier, o.name), o.name, verdict(o.problems), published(o)]))] : []));
+}
+
+// The outputs here that follow a structure. The check runs pentagon.py, so it fills in after the rest is drawn.
+function followed(d) {
+  const outputs = d.outputs.filter(o => o.structure);
+  if (!outputs.length) return [];
+  const checks = outputs.map(() => el("span", { class: "meta", text: "Checking…" }));
+  invoke("structures").then(all => outputs.forEach((o, i) => checks[i].replaceWith(
+    verdict(all.find(s => s.name === o.structure)?.outputs.find(u => u.dossier === d.id && u.name === o.name)?.problems))),
+    e => checks.forEach(c => c.textContent = String(e)));
+  return [el("h3", { text: "Structures" }), uses("Structure", outputs.map((o, i) => [go(o.structure, "structures", o.structure), o.name, checks[i], published(o)]))];
+}
+
+function open(id, name = null) {
+  if (current !== id || name) output = name, view = null, tall = 0, shown = "";
+  current = id;
+}
+
 async function refresh() {
   const list = await invoke("dossiers");
   if (current === null && list.length) current = list[0].id; // open on the newest
@@ -161,10 +247,17 @@ async function refresh() {
       el("span"),
       el("div", { class: "meta", text: `${d.created.slice(0, 10)} · ${plural(d.findings, "finding")} · ${plural(d.gaps, "gap")}`
         + (d.unsorted ? ` · ${d.unsorted} unsorted` : "") }));
-    b.onclick = () => { if (current !== d.id) output = view = null, tall = 0; current = d.id; refresh(); };
+    b.onclick = () => { open(d.id); refresh(); };
     return b;
   }) : [el("p", { class: "empty", text: "No dossiers yet." })]));
-  if (current !== null) show(await invoke("dossier", { id: current }));
+  const at = current;
+  document.getElementById("structures").setAttribute("aria-current", String(at === "structures"));
+  if (at === null) return;
+  const got = await (at === "structures" ? invoke("structures").catch(String) : invoke("dossier", { id: at }));
+  if (at !== current) return; // something else was opened meanwhile
+  if (at !== "structures") show(got);
+  else if (Array.isArray(got)) showStructures(got);
+  else shown = "", document.getElementById("main").replaceChildren(el("h2", { text: "Structures" }), el("p", { class: "gap", text: got }));
 }
 
 function show(d) {
@@ -188,8 +281,7 @@ function show(d) {
 
   const item = f => {
     const head = f.title || f.excerpt.slice(0, 80);
-    const title = /^https?:\/\//.test(f.url || "") ? el("a", { text: head, href: "#" }) : el("strong", { text: head });
-    if (title.tagName === "A") title.onclick = e => { e.preventDefault(); openUrl(f.url); };
+    const title = /^https?:\/\//.test(f.url || "") ? link(head, f.url) : el("strong", { text: head });
     return el("div", { class: "finding" }, title, el("span", { class: "when", text: f.at || "" }),
       ...(VIA[f.via] ? [el("span", { class: "via", text: VIA[f.via] })] : []),
       f.title ? el("div", { text: f.excerpt }) : "");
@@ -201,6 +293,7 @@ function show(d) {
   document.getElementById("main").replaceChildren(
     el("header", {}, mascot(d.mood, 56), el("div", {}, el("h2", { text: d.topic }),
       el("div", { class: "meta", text: `${MOODS[d.mood]} · opened ${d.created.slice(0, 16).replace("T", " ")} UTC${listening}` }))),
+    ...followed(d),
     ...(d.outputs.length ? [viewer(d.outputs)] : []),
     el("h3", { text: "Coverage" }), coverage,
     el("h3", { text: "Findings" }), ...(findings.length ? findings : [el("p", { class: "empty", text: "None yet." })]),
@@ -212,6 +305,7 @@ function show(d) {
         el("span", { class: "when", text: c.at.slice(11, 19) }), el("code", { text: c.tool.replace(/^mcp__/, "") }))))] : []));
 }
 
+document.getElementById("structures").onclick = () => { open("structures"); refresh(); };
 refresh();
 setInterval(refresh, 3000); // a canvass in progress fills in live
 </script>

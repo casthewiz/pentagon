@@ -26,6 +26,20 @@ Sources run through the agent's own MCP connectors, so there are no API keys
 to manage: if your agent can reach a tool, pentagon can use it. The skill is
 [pentagon-canvass](skills/pentagon-canvass/SKILL.md).
 
+## Structures
+
+Someone else's PRD, RFC or DACI has its own sections. Give your agent their
+template ("capture this as our RFC format") and it's kept as a
+[structure](structures/CONTRACT.md) in `~/.pentagon/structures/`, on your
+machine only. Then ask for a dossier in that shape ("write dossier 3 as an
+RFC"): the [pentagon-structure](skills/pentagon-structure/SKILL.md) skill
+writes it beside the brief, checks it, and publishes it where you say.
+
+`output check` fails a document that misses a section, leaves one uncited
+without saying so, fills one that's someone else's, keeps the template's
+prompts, or links to anything that isn't a finding. Once published, a page is
+never filed as evidence for the dossier it came from.
+
 ## Prism
 
 A canvass is a snapshot. Prism keeps a dossier current once you follow it:
@@ -84,7 +98,10 @@ with `/hooks`.
 | `dossier new TOPIC` | Opens a dossier, prints its id |
 | `dossier list` / `dossier show ID [--json]` | Lists dossiers / prints one as markdown or JSON |
 | `dossier brief ID FILE [--format F]` | Attaches the brief: the output named `brief` |
-| `output add ID FILE [--name N] [--format F]` | Attaches any other output; named after the file unless `--name` says otherwise; the same name again replaces it |
+| `output add ID FILE [--name N] [--format F] [--structure S]` | Attaches any other output; named after the file unless `--name` says otherwise; the same name again replaces it |
+| `output check ID NAME` | Says how an output departs from its structure; exits 1 if it does |
+| `output published ID NAME URL` / `unpublished ID NAME` | Records the page an output was published to / forgets it |
+| `structure list [--json]` | Lists the structures and what's wrong with any; exits 1 if something is / everything about them, and the outputs that follow each |
 | `finding add ID --source S --excerpt TEXT [--title] [--url] [--at]` | Records a finding |
 | `gap add ID --source S --reason TEXT` | Records a source that had nothing |
 | `prism follow ID [--alias A ...] [--every MIN]` / `unfollow ID` / `list` | Follows a dossier / stops / lists what's followed |
@@ -123,6 +140,14 @@ Each output opens in the viewer for its stored format, and you can switch:
 
 Rendered outputs keep their own CSS but can't run scripts or load anything
 remote. Their links open in your browser.
+
+**Structures**, at the top of the sidebar, lists every
+[structure](#structures) you've captured: where it came from, who fills each
+section, what's wrong with its file, and which dossiers have an output in it.
+Each dossier lists its own the same way: whether each output passes
+`output check`, and the page it was published to. The app gets this from
+`~/.pentagon/repo/pentagon.py`, so it needs `python3`; it never edits a
+structure.
 
 Each dossier's pentagon shows its state, checked in this order:
 
