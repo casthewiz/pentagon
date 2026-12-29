@@ -4,8 +4,10 @@
 
 use std::path::PathBuf;
 
+use pulldown_cmark::{Options, Parser, html};
 use rusqlite::{Connection, OpenFlags, Row};
 use serde_json::{Map, Value, json};
+use tauri_plugin_opener::OpenerExt;
 
 fn db_path() -> PathBuf {
     let home = std::env::var_os("PENTAGON_HOME")
@@ -48,7 +50,8 @@ fn query(con: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<V
 /// from a session that wrote to it. Moods, first match wins: working (written in the last 2 minutes), listening
 /// (prism follows it), failed (no brief and idle 15 minutes: the canvass stopped), waiting (no brief yet), gaps
 /// (briefed, some source had nothing), done.
-const DOSSIERS: &str = "with s as (select d.*, w.aliases, w.last_swept, \
+const DOSSIERS: &str = "with s as (select d.id, d.topic, d.created, w.aliases, w.last_swept, \
+    exists (select 1 from outputs where dossier = d.id and name = 'brief') briefed, \
     (select count(*) from findings where dossier = d.id) findings, \
     (select count(*) from gaps where dossier = d.id) gaps, \
     (select count(*) from candidates where dossier = d.id and classified is null) unsorted, \
@@ -60,8 +63,8 @@ const DOSSIERS: &str = "with s as (select d.*, w.aliases, w.last_swept, \
   select *, case \
     when julianday('now') - julianday(last) < 2.0 / 1440 then 'working' \
     when aliases is not null then 'listening' \
-    when brief is null and julianday('now') - julianday(coalesce(last, created)) >= 15.0 / 1440 then 'failed' \
-    when brief is null then 'waiting' \
+    when not briefed and julianday('now') - julianday(coalesce(last, created)) >= 15.0 / 1440 then 'failed' \
+    when not briefed then 'waiting' \
     when gaps > 0 then 'gaps' else 'done' end mood \
   from s";
 
@@ -70,9 +73,29 @@ fn list_dossiers(path: &PathBuf) -> Result<Vec<Value>, String> {
     query(&con, &format!("{DOSSIERS} order by id desc"), [])
 }
 
+/// An output as HTML, by its stored format. None for text, and for a format this build doesn't know: the UI shows those raw.
+/// Not sanitized: the UI only ever puts it in a frame that can't run scripts.
+fn render(format: &str, body: &str) -> Option<String> {
+    match format {
+        "markdown" => {
+            let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES;
+            let mut out = String::new();
+            html::push_html(&mut out, Parser::new_ext(body, options));
+            Some(out)
+        }
+        "html" => Some(body.to_string()),
+        _ => None,
+    }
+}
+
 fn load_dossier(path: &PathBuf, id: i64) -> Result<Value, String> {
     let con = open(path)?.ok_or("no dossiers yet")?;
     let mut d = query(&con, &format!("{DOSSIERS} where id = ?"), [id])?.pop().ok_or(format!("no dossier {id}"))?;
+    let mut outputs = query(&con, "select name, format, body, added from outputs where dossier = ? order by name <> 'brief', name", [id])?;
+    for o in &mut outputs {
+        o["html"] = json!(render(o["format"].as_str().unwrap_or(""), o["body"].as_str().unwrap_or("")));
+    }
+    d["outputs"] = json!(outputs);
     d["findings"] = json!(query(&con, "select * from findings where dossier = ? order by source, coalesce(at, added) desc", [id])?);
     d["gaps"] = json!(query(&con, "select * from gaps where dossier = ? order by source", [id])?);
     d["candidates"] = json!(query(&con, "select * from candidates where dossier = ? and classified is null \
@@ -93,9 +116,28 @@ fn dossier(id: i64) -> Result<Value, String> {
     load_dossier(&db_path(), id)
 }
 
+/// The webview stays on the app. A link in a rendered output navigates the window, because WebKit fires no click handlers in
+/// a frame without scripts; http(s) goes to the browser instead, and anything else goes nowhere.
+fn links<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("links")
+        .on_navigation(|webview, url| match url.scheme() {
+            "tauri" | "about" => true,
+            "http" | "https" if url.host_str() == Some("tauri.localhost") => true, // the app itself, on Windows
+            "http" | "https" => {
+                if let Err(e) = webview.opener().open_url(url.as_str(), None::<&str>) {
+                    eprintln!("couldn't open {url}: {e}");
+                }
+                false
+            }
+            _ => false,
+        })
+        .build()
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(links())
         .invoke_handler(tauri::generate_handler![dossiers, dossier])
         .run(tauri::generate_context!())
         .expect("pentagon-app failed to start");
@@ -138,6 +180,25 @@ mod tests {
         assert_eq!(d["calls"][0]["tool"], "mcp__slack__search");
         assert!(load_dossier(&home.join("pentagon.db"), 999).unwrap_err().contains("no dossier 999"));
 
+        // each output with its format, and HTML where there's a viewer for it
+        let report = home.join("report");
+        std::fs::write(&report, "[a](https://x/1)\n\n- one\n\n|h|\n|-|\n|c|\n").unwrap();
+        for format in ["markdown", "html", "text"] {
+            py(&["output", "add", &id, report.to_str().unwrap(), "--name", format, "--format", format]);
+        }
+        Connection::open(home.join("pentagon.db")).unwrap()
+            .execute("insert into outputs values (?, 'later', 'hologram', 'b', '2026-12-28')", [&id]).unwrap();
+        let d = load_dossier(&home.join("pentagon.db"), id.parse().unwrap()).unwrap();
+        let outputs: std::collections::HashMap<&str, &Value> =
+            d["outputs"].as_array().unwrap().iter().map(|o| (o["name"].as_str().unwrap(), o)).collect();
+        assert_eq!(outputs.len(), 4);
+        for part in [r#"<a href="https://x/1">a</a>"#, "<li>one</li>", "<td>c</td>"] {
+            assert!(outputs["markdown"]["html"].as_str().unwrap().contains(part), "{part}");
+        }
+        assert_eq!(outputs["html"]["html"], outputs["html"]["body"]);
+        assert_eq!((&outputs["text"]["format"], &outputs["text"]["html"]), (&json!("text"), &Value::Null));
+        assert_eq!((&outputs["later"]["body"], &outputs["later"]["html"]), (&json!("b"), &Value::Null));
+
         // one dossier per mood, aged by rewriting its timestamps
         let brief = home.join("brief.md");
         std::fs::write(&brief, "b").unwrap();
@@ -161,11 +222,13 @@ mod tests {
             (new("stalled", 20, true, false, false), "failed"),
             (new("never started", 20, false, false, false), "failed"),
             (new("slow source", 5, true, false, false), "waiting"),
+            (new("report but no brief", 20, true, false, false), "failed"),
             (new("briefed with gaps", 60, true, true, true), "gaps"),
             (new("briefed", 60, true, false, true), "done"),
             (new("followed", 60, true, false, false), "listening"),
         ];
-        let followed = &cases[6].0;
+        py(&["output", "add", &cases[4].0, report.to_str().unwrap()]);
+        let followed = &cases[7].0;
         py(&["prism", "follow", followed, "--alias", "acme"]);
         let con = Connection::open(home.join("pentagon.db")).unwrap();
         con.execute("insert into candidates (dossier, source, url, excerpt, added) values (?, 'slack', 'https://x/9', 'maybe', '2026-12-11')",

@@ -83,7 +83,8 @@ with `/hooks`.
 | --- | --- |
 | `dossier new TOPIC` | Opens a dossier, prints its id |
 | `dossier list` / `dossier show ID [--json]` | Lists dossiers / prints one as markdown or JSON |
-| `dossier brief ID FILE` | Attaches the brief |
+| `dossier brief ID FILE [--format F]` | Attaches the brief: the output named `brief` |
+| `output add ID FILE [--name N] [--format F]` | Attaches any other output; named after the file unless `--name` says otherwise; the same name again replaces it |
 | `finding add ID --source S --excerpt TEXT [--title] [--url] [--at]` | Records a finding |
 | `gap add ID --source S --reason TEXT` | Records a source that had nothing |
 | `prism follow ID [--alias A ...] [--every MIN]` / `unfollow ID` / `list` | Follows a dossier / stops / lists what's followed |
@@ -92,6 +93,11 @@ with `/hooks`.
 | `app install` / `build` / `uninstall` | Builds the app into `/Applications` and rebuilds it on pull / rebuilds now / stops rebuilding |
 | `install` | Links the skills and hooks into every agent host it finds |
 | `doctor` / `config` | Shows hosts, sources, classifiers and prism / prints the merged config |
+
+A dossier holds any number of outputs, each stored with its format:
+`markdown` (`.md`, `.markdown`, or no extension), `html` (`.html`, `.htm`) or
+`text` (`.txt`). It comes from `--format` or the extension, never from the
+contents; any other extension needs `--format`.
 
 ## Configuration
 
@@ -103,9 +109,21 @@ source is a markdown doc and one config line; see the
 
 ## The app
 
-A desktop app (Tauri) shows every dossier: the brief, coverage by source with
+A desktop app (Tauri) shows every dossier: its outputs, coverage by source with
 gaps called out, and the findings with links back to each source. It reads the
 same database and fills in live while a canvass runs or prism files something.
+
+Each output opens in the viewer for its stored format, and you can switch:
+
+| Format | Views |
+| --- | --- |
+| `markdown` | Markdown, HTML source, Raw |
+| `html` | HTML, Raw |
+| `text`, or one this build doesn't know | Raw |
+
+Rendered outputs keep their own CSS but can't run scripts or load anything
+remote. Their links open in your browser.
+
 Each dossier's pentagon shows its state, checked in this order:
 
 | State | When | Pentagon |

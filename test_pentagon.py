@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -76,6 +77,50 @@ class Pentagon(unittest.TestCase):
         self.assertIn("- [#eng: paused](https://x/1) (2026-12-01)", md)
         self.assertIn("- zoom: no Zoom MCP connected", md)
         self.assertIn("Acme rollout", self.run_p("dossier", "list").stdout)
+
+    def test_outputs(self):
+        id = self.run_p("dossier", "new", "Acme").stdout.strip()
+        body = "<b>not</b> what the **contents** look like"
+        def add(file, *args, ok=True):
+            (self.tmp / file).write_text(body)
+            return self.run_p("output", "add", id, file, *args, ok=ok)
+        for file, format in {"a.md": "markdown", "b.markdown": "markdown", "c.HTML": "html", "d.htm": "html", "e.txt": "text",
+                             "f": "markdown"}.items():
+            add(file)
+            self.assertEqual(self.sql("select format, body from outputs where name = ?", file), [(format, body)], file)
+        r = add("g.csv", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--format markdown|html|text", r.stderr)
+        self.assertEqual(self.sql("select count(*) from outputs"), [(6,)])
+        add("g.csv", "--format", "text", "--name", "a.md")  # same name: replaces a.md's
+        self.assertEqual(self.sql("select format from outputs where name = 'a.md'"), [("text",)])
+        self.assertEqual(self.sql("select count(*) from outputs"), [(6,)])
+        add("a.html")  # beside a.md, not over it
+        self.assertEqual(self.sql("select count(*) from outputs"), [(7,)])
+        self.assertIsNone(json.loads(self.run_p("dossier", "show", id, "--json").stdout)["brief"])
+
+        (self.tmp / "report.html").write_text("<h1>Brief</h1>")
+        self.run_p("dossier", "brief", id, "report.html")
+        d = json.loads(self.run_p("dossier", "show", id, "--json").stdout)
+        self.assertEqual((d["brief"], d["outputs"][0]["name"], d["outputs"][0]["format"]), ("<h1>Brief</h1>", "brief", "html"))
+        self.assertIn("- c.HTML (html)", self.run_p("dossier", "show", id).stdout)
+        self.assertNotEqual(self.run_p("output", "add", "99", "a.md", ok=False).returncode, 0)
+
+        payload = {"session_id": "s1", "tool_name": "Bash", "tool_input": {"command": f"pentagon.py output add {id} a.md"}}
+        subprocess.run([sys.executable, str(ROOT / "pentagon.py"), "hook"], input=json.dumps(payload), env=self.env, text=True, check=True)
+        self.assertEqual(self.sql("select session, dossier from links"), [("s1", int(id))])
+
+    def test_briefs_from_before_outputs_are_kept(self):
+        brief = "# Acme\r\n\n[x](https://x/1) \u2014 \U0001f4c1  \n"
+        (self.tmp / "home").mkdir()
+        self.sql("create table dossiers (id integer primary key, topic text not null, created text not null, brief text)")
+        self.sql("insert into dossiers values (1, 'Acme', '2026-12-01', ?), (2, 'None yet', '2026-12-01', null)", brief)
+        for _ in range(2):
+            self.run_p("dossier", "list")
+            self.assertEqual(self.sql("select dossier, name, format, body from outputs"), [(1, "brief", "markdown", brief)])
+        self.run_p("output", "add", "1", str(ROOT / "README.md"), "--name", "brief")  # a newer brief isn't undone by the old one
+        self.run_p("dossier", "list")
+        self.assertNotEqual(self.sql("select body from outputs"), [(brief,)])
 
     def test_unknown_dossier_fails(self):
         r = self.run_p("finding", "add", "99", "--source", "slack", "--excerpt", "x", ok=False)
@@ -232,9 +277,10 @@ class Pentagon(unittest.TestCase):
 
     def test_sweep_resumes_a_cut_off_source(self):
         self.sweep_config(items_per_sweep=2)
+        at = [(datetime.now(timezone.utc) - timedelta(days=3 - n)).isoformat(timespec="seconds") for n in range(3)]  # within lookback_days
         (self.tmp / "fake.py").write_text(
             "def search(terms, since, limit, token):\n"
-            "    hits = [{'title': f'acme {n}', 'url': f'https://x/{n}', 'excerpt': 'acme', 'at': f'2026-12-2{n}T00:00:00+00:00'}"
+            f"    hits = [{{'title': f'acme {{n}}', 'url': f'https://x/{{n}}', 'excerpt': 'acme', 'at': {at}[n]}}"
             " for n in (2, 1, 0)]\n"
             "    return sorted([h for h in hits if h['at'] >= since], key=lambda h: h['at'])[:limit]\n")
         a = self.run_p("dossier", "new", "Acme").stdout.strip()
