@@ -57,6 +57,10 @@ by whom, what's open or contested, and who to ask. Every sentence that states
 a fact cites its source by link. Where sources disagree, say so and cite
 both. End with the gaps, so the reader knows what wasn't checked.
 
+Keep the brief in this order whatever the user wants it for: it's the root every
+other document is written from. For a PRD, a DACI, a post-mortem or any other
+party's format, use the `pentagon-structure` skill, which adds it beside the brief.
+
 If the user also wants something else out of it (an HTML report, a timeline),
 attach that beside the brief. Its format comes from the extension (`.md`,
 `.html`, `.txt`) or `--format`:

@@ -110,6 +110,208 @@ class Pentagon(unittest.TestCase):
         subprocess.run([sys.executable, str(ROOT / "pentagon.py"), "hook"], input=json.dumps(payload), env=self.env, text=True, check=True)
         self.assertEqual(self.sql("select session, dossier from links"), [("s1", int(id))])
 
+    def structure(self, name="record", edit=lambda s: s):
+        """The contract's own example, kept as a structure."""
+        example = re.search(r"^````markdown\n(.*?)^````$", (ROOT / "structures" / "CONTRACT.md").read_text(), re.M | re.S)[1]
+        path = self.tmp / "home" / "structures" / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(edit(example))
+
+    def test_structure_list(self):
+        self.assertEqual(self.run_p("structure", "list").stdout, "")
+        self.structure()
+        self.assertRegex(self.run_p("structure", "list").stdout, r"^record +2026-12-28  https://example.com/templates/decision\n$")
+        for edit, problem in {
+            lambda s: s.replace("- origin:", "- from:"): "no origin under From",
+            lambda s: s.replace("## Publish", "## Later"): "nothing under Publish",
+            lambda s: s.partition("## Template")[0]: "nothing under Template",
+            lambda s: s.replace("| Pros | dossier |", "| Pros | |"): "no one fills Pros",
+            lambda s: s.replace("| Pros | dossier |", "| Cons | dossier |"): "missing: Cons",
+            # a label's words in prose, or as part of a longer heading, aren't the label
+            lambda s: s.replace("| Pros | dossier |", "| needed now | dossier |"): "missing: needed now",
+            lambda s: s.replace("**Pros**\n", "The Pros\n"): "missing: Pros",
+            lambda s: s.replace("\n## Context\n", "\n## Context and history\n"): "missing: Context",
+            lambda s: s.replace("| Status | dossier |\n", "").replace("| Context |", "| Status | dossier |\n| Context |"): "out of order: ",
+        }.items():
+            self.structure("broken", edit)
+            r = self.run_p("structure", "list", ok=False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn(f"  {problem}", r.stdout)
+            self.assertIn("record ", r.stdout)
+
+    GOOD = """Status: Not in the dossier
+
+| Field | Value |
+| --- | --- |
+| Driver | Waiting on Product. Who is driving the decision? |
+
+## CONTEXT
+Paused on the data fix ([Slack](https://x/1)).
+
+### An extra section
+Not one the template has.
+
+## **Options**
+
+**Pros:** cheap ([Notion](https://app.notion.com/p/Costs-0123456789abcdef0123456789abcdef?pvs=4))
+
+## Decision
+Waiting on Approver
+"""
+
+    def output(self, id, body, *args, ok=True):
+        (self.tmp / "doc.md").write_text(body)
+        return self.run_p("output", "add", id, "doc.md", "--structure", "record", *args, ok=ok)
+
+    def test_output_structure(self):
+        id = self.run_p("dossier", "new", "Acme").stdout.strip()
+        self.assertIn("no structure record", self.output(id, "x", ok=False).stderr)
+        self.structure(edit=lambda s: s.replace("## Publish", "## Later"))
+        self.assertIn("isn't valid", self.output(id, "x", ok=False).stderr)
+        self.structure()
+        self.assertIn("stays neutral", self.output(id, "x", "--name", "brief", ok=False).stderr)
+        self.assertIn("only markdown", self.output(id, "x", "--format", "html", ok=False).stderr)
+        self.assertEqual(self.sql("select count(*) from outputs"), [(0,)])
+        self.output(id, self.GOOD)
+        self.assertEqual(self.sql("select name, format, structure from outputs"), [("doc.md", "markdown", "record")])
+        self.assertIn("- doc.md (record)", self.run_p("dossier", "show", id).stdout)
+        self.run_p("output", "add", id, "doc.md")  # replaced by one that follows nothing
+        self.assertIn("follows no structure", self.run_p("output", "check", id, "doc.md", ok=False).stderr)
+        self.assertIn("no output named nope", self.run_p("output", "check", id, "nope", ok=False).stderr)
+
+    def test_output_check(self):
+        id = self.run_p("dossier", "new", "Acme").stdout.strip()
+        self.structure()
+        for url in ("https://x/1", "https://www.notion.so/0123456789abcdef0123456789abcdef"):
+            self.run_p("finding", "add", id, "--source", "s", "--url", url, "--excerpt", "x")
+        self.output(id, self.GOOD)
+        self.assertEqual(self.run_p("output", "check", id, "doc.md").stdout, "doc.md follows record\n")
+        for old, new, problems in [
+            ("## CONTEXT\n", "", ["missing: Context"]),  # and only that: the later sections still match
+            ("Status: Not in the dossier\n", "", ["missing: Status"]),
+            ("## CONTEXT\n", "The context\n", ["missing: Context"]),
+            ("([Slack](https://x/1))", "", ['uncited: Context (cite a finding, or say "Not in the dossier")']),
+            # a link in an extra section, or in the next one's heading, isn't Context's
+            ("([Slack](https://x/1)).\n\n### An extra section", ".\n\n## [Extra](https://x/1)",
+             ['uncited: Context (cite a finding, or say "Not in the dossier")']),
+            ("https://x/1", "https://x/2", ["not a finding: https://x/2"]),
+            ("Waiting on Approver", "Go ahead (https://x/1)", ['not ours to fill: Decision (say "Waiting on Approver")']),
+            ("Paused", "*Why is this decision needed now?* Paused", ["leftover prompt: why is this decision needed now?"]),
+            ("## Decision\nWaiting on Approver\n", "", ["missing: Decision"]),
+        ]:
+            self.assertIn(old, self.GOOD)
+            self.output(id, self.GOOD.replace(old, new))
+            r = self.run_p("output", "check", id, "doc.md", ok=False)
+            self.assertEqual((r.returncode, r.stderr.splitlines()), (1, problems), new)
+        moved = "## Decision\nWaiting on Approver\n"
+        self.output(id, self.GOOD.replace(moved, "").replace("## CONTEXT", moved + "\n## CONTEXT"))
+        self.assertEqual(self.run_p("output", "check", id, "doc.md", ok=False).stderr, "out of order: Decision\n")
+
+    def test_structures_and_their_outputs(self):
+        for name in ("record", "unused", "gone"):
+            self.structure(name)
+        self.structure("broken", lambda s: s.replace("- origin:", "- from:"))
+        a, b = (self.run_p("dossier", "new", t).stdout.strip() for t in ("Acme", "Globex"))
+        for id in (a, b):
+            self.output(id, self.GOOD, "--name", "adr")
+        self.run_p("finding", "add", a, "--source", "s", "--url", "https://x/1", "--excerpt", "x")
+        self.run_p("output", "published", a, "adr", "https://x/page")
+        self.run_p("output", "add", a, "doc.md", "--name", "old", "--structure", "gone")
+        (self.tmp / "home" / "structures" / "gone.md").unlink()
+        got = {s["name"]: s for s in json.loads(self.run_p("structure", "list", "--json").stdout)}
+        self.assertEqual({n: s["problems"] for n, s in got.items()},
+                         {"broken": ["no origin under From"], "record": [], "unused": [], "gone": ["its file is gone"]})
+        self.assertEqual((got["record"]["origin"], got["record"]["sections"][1]), ("https://example.com/templates/decision", ["Driver", "Product"]))
+        notion = "not a finding: https://app.notion.com/p/Costs-0123456789abcdef0123456789abcdef?pvs=4"
+        self.assertEqual([(o["dossier"], o["topic"], o["name"], o["published"], o["problems"]) for o in got["record"]["outputs"]], [
+            (int(b), "Globex", "adr", None, ["not a finding: https://x/1", notion]),
+            (int(a), "Acme", "adr", "https://x/page", [notion])])
+        self.assertEqual([(o["name"], o["problems"]) for o in got["gone"]["outputs"]], [("old", None)])
+        self.assertEqual(got["unused"]["outputs"], [])
+
+    def test_labels(self):
+        p = load("pentagon.py")
+        found = [(f[0], f[1]) for f in p.labels(
+            'Driver: x\n\n<tr>\n<td>\n<b>Who\u2019s in</b>\n</td>\n<td>y</td>\n</tr>\n<toggle heading="h2">\nMore \u00b7 info\n</toggle>\n'
+            "<b>Any risks?</b>\n- **Outcome:** z\n```\n# not one\n```\nsome **bold** words\nNote: prose\n")]
+        self.assertEqual(found, [("driver", 7), ("who's in", 7), ("more \u00b7 info", 2), ("any risks?", 7), ("outcome", 7)])
+        self.assertEqual(p.prompts("| Name of field | Its value here |\n| --- | --- |\n| Driver | Who drives this decision? |\n\n"
+                                   "<p>\n*What came before this one?*\n</p>\n\n| Another field | Another value here |\n| --- | --- |\n"),
+                         ["who drives this decision?", "what came before this one?"])
+        # a label that repeats: losing the first doesn't cost the ones after it
+        sections = [(s, "dossier") for s in ("Decision", "Status", "Options", "Decision")]
+        found = p.labels("# Status\n# Options\n# Decision\n")
+        self.assertEqual(p.misplaced(sections, found, p.align(sections, found)), ["missing: Decision"])
+
+    def test_published(self):
+        id = self.run_p("dossier", "new", "Acme").stdout.strip()
+        other = self.run_p("dossier", "new", "Acme too").stdout.strip()
+        for d in (id, other):
+            self.run_p("prism", "follow", d, "--alias", "Acme")
+        (self.tmp / "doc.md").write_text("x")
+        self.run_p("output", "add", id, "doc.md")
+        page = "0123456789abcdef0123456789abcdef"
+        for d, via in ((id, "ambient"), (other, "ambient")):  # filed before the page was recorded as ours
+            self.sql("insert into findings (dossier, source, url, excerpt, added, via) values (?, 'notion', ?, 'Acme', '2026-12-01', ?)",
+                     int(d), f"https://app.notion.com/p/{page}", via)
+        self.sql("insert into candidates (dossier, source, url, excerpt, added) values (?, 'notion', ?, 'x', '2026-12-01')",
+                 int(id), f"https://app.notion.com/p/{page}")
+        self.run_p("finding", "add", id, "--source", "slack", "--url", "https://x/1", "--excerpt", "kept")
+        self.run_p("output", "published", id, "doc.md", f"https://www.notion.so/Acme-PRD-{page}?pvs=4")
+        self.assertEqual(self.sql("select count(*) from candidates"), [(0,)])
+        self.run_p("output", "published", id, "doc.md", f"https://app.notion.com/p/{page}")  # the same page
+        self.run_p("output", "add", id, "doc.md")  # a new draft keeps its page
+        url = f"https://www.notion.so/Acme-PRD-{page}"
+        self.assertEqual(self.sql("select dossier, output, url from published"), [(int(id), "doc.md", url)])
+        self.assertIn(f"- doc.md (markdown): {url}", self.run_p("dossier", "show", id).stdout)
+        r = self.run_p("output", "published", id, "doc.md", "https://www.notion.so/" + "f" * 32, ok=False)
+        self.assertIn(f"already published at {url}", r.stderr)
+        self.assertIn("needs the page's URL", self.run_p("output", "published", id, "doc.md", ok=False).stderr)
+
+        p = load("pentagon.py")
+        con = sqlite3.connect(self.tmp / "home" / "pentagon.db")
+        con.row_factory = sqlite3.Row
+        for host in ("https://app.notion.com/p/", "https://www.notion.so/", "https://www.notion.so/Acme-PRD-"):
+            hit = {"source": "notion", "title": "PRD: Acme", "url": host + page, "excerpt": "Acme"}
+            self.assertFalse(p.file_finding(con, int(id), hit, "sweep"))
+            self.assertFalse(p.file_candidate(con, int(id), hit))
+            self.hook({"session_id": "s9", "hook_event_name": "PostToolUse", "tool_name": "mcp__n__fetch", "tool_input": {},
+                       "tool_response": f"PRD: Acme {host + page}"})
+        con.close()
+        self.assertEqual(self.sql("select url from findings where dossier = ?", int(id)), [("https://x/1",)])
+        self.assertTrue(self.sql("select 1 from findings where dossier = ?", int(other)))  # it's evidence for another dossier
+        r = self.run_p("finding", "add", id, "--source", "notion", "--url", url, "--excerpt", "x", ok=False)
+        self.assertIn("published from this dossier", r.stderr)
+
+    def test_labels_arent_eaten(self):
+        p = load("pentagon.py")
+        self.assertEqual([f[0] for f in p.labels("# Decision: which size?\n\n## Status\n")], ["decision: which size?", "status"])
+        self.assertEqual([f[0] for f in p.labels("**Status:** draft\n")], ["status"])
+        self.assertEqual(p.plain("under <300 jobs\nNot in the dossier, then >5"), "under <300 jobs not in the dossier, then >5")
+
+    def test_published_can_be_corrected(self):
+        id = self.run_p("dossier", "new", "Acme").stdout.strip()
+        (self.tmp / "doc.md").write_text("x")
+        self.run_p("output", "add", id, "doc.md")
+        self.assertIn("not a URL", self.run_p("output", "published", id, "doc.md", "acme-prd", ok=False).stderr)
+        self.run_p("output", "published", id, "doc.md", "https://x/typo")
+        self.run_p("output", "unpublished", id, "doc.md")
+        self.run_p("finding", "add", id, "--source", "s", "--url", "https://x/typo", "--excerpt", "evidence again")
+        self.run_p("output", "published", id, "doc.md", "https://x/right")
+        self.assertEqual(self.sql("select url from published"), [("https://x/right",)])
+
+    def test_outputs_from_before_structures_are_kept(self):
+        self.run_p("dossier", "new", "Acme")
+        body = "# Acme\r\n\n\U0001f4c1  \n"
+        self.sql("drop table outputs")
+        self.sql("create table outputs (dossier integer not null references dossiers(id), name text not null, format text not null,"
+                 " body text not null, added text not null, primary key (dossier, name))")
+        self.sql("insert into outputs values (1, 'brief', 'markdown', ?, '2026-12-01'), (1, 'r.html', 'html', '<p>', '2026-12-02')", body)
+        for _ in range(2):
+            self.run_p("dossier", "list")
+            self.assertEqual(self.sql("select * from outputs order by name"), [
+                (1, "brief", "markdown", body, "2026-12-01", None), (1, "r.html", "html", "<p>", "2026-12-02", None)])
+
     def test_briefs_from_before_outputs_are_kept(self):
         brief = "# Acme\r\n\n[x](https://x/1) \u2014 \U0001f4c1  \n"
         (self.tmp / "home").mkdir()
@@ -139,7 +341,7 @@ class Pentagon(unittest.TestCase):
     def test_install_and_doctor(self):
         (self.tmp / ".claude").mkdir()
         out = self.run_p("install").stdout
-        self.assertIn("claude-code: 1 skills", out)
+        self.assertIn("claude-code: 2 skills", out)
         self.assertIn("codex: not here, skipped", out)
         self.assertEqual((self.tmp / ".claude/skills/pentagon-canvass").resolve(), ROOT / "skills/pentagon-canvass")
         self.assertEqual((self.tmp / "home/repo").resolve(), ROOT)

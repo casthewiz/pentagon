@@ -2,7 +2,8 @@
 //! read-only; pentagon.py is the only writer.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use pulldown_cmark::{Options, Parser, html};
 use rusqlite::{Connection, OpenFlags, Row};
@@ -91,7 +92,9 @@ fn render(format: &str, body: &str) -> Option<String> {
 fn load_dossier(path: &PathBuf, id: i64) -> Result<Value, String> {
     let con = open(path)?.ok_or("no dossiers yet")?;
     let mut d = query(&con, &format!("{DOSSIERS} where id = ?"), [id])?.pop().ok_or(format!("no dossier {id}"))?;
-    let mut outputs = query(&con, "select name, format, body, added from outputs where dossier = ? order by name <> 'brief', name", [id])?;
+    let mut outputs = query(&con, "select name, format, body, added, structure, \
+        (select url from published where dossier = o.dossier and output = o.name) published \
+        from outputs o where dossier = ? order by name <> 'brief', name", [id])?;
     for o in &mut outputs {
         o["html"] = json!(render(o["format"].as_str().unwrap_or(""), o["body"].as_str().unwrap_or("")));
     }
@@ -104,6 +107,18 @@ fn load_dossier(path: &PathBuf, id: i64) -> Result<Value, String> {
                  where l.dossier = ?1 and c.at >= ?2 order by c.at";
     d["calls"] = json!(query(&con, calls, rusqlite::params![id, d["created"].as_str()])?);
     Ok(d)
+}
+
+/// Every structure with the outputs that follow it, from pentagon.py: it alone knows how to read and check them.
+fn load_structures(script: &Path) -> Result<Value, String> {
+    let out = Command::new("python3").arg(script).args(["structure", "list", "--json"]).output()
+        .map_err(|e| format!("couldn't run python3: {e}"))?;
+    serde_json::from_slice(&out.stdout).map_err(|_| format!("{} failed: {}", script.display(), String::from_utf8_lossy(&out.stderr).trim()))
+}
+
+#[tauri::command(async)] // off the main thread: it waits on a process
+fn structures() -> Result<Value, String> {
+    load_structures(&db_path().with_file_name("repo").join("pentagon.py"))
 }
 
 #[tauri::command]
@@ -135,10 +150,12 @@ fn links<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
 }
 
 fn main() {
+    // running pentagon.py brings an older database up to date; until it has, the queries here can fail, and the UI retries
+    std::thread::spawn(structures);
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(links())
-        .invoke_handler(tauri::generate_handler![dossiers, dossier])
+        .invoke_handler(tauri::generate_handler![dossiers, dossier, structures])
         .run(tauri::generate_context!())
         .expect("pentagon-app failed to start");
 }
@@ -146,7 +163,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
 
     /// Seeds a db through pentagon.py itself, so a schema change on either side fails here.
     #[test]
@@ -187,7 +203,7 @@ mod tests {
             py(&["output", "add", &id, report.to_str().unwrap(), "--name", format, "--format", format]);
         }
         Connection::open(home.join("pentagon.db")).unwrap()
-            .execute("insert into outputs values (?, 'later', 'hologram', 'b', '2026-12-28')", [&id]).unwrap();
+            .execute("insert into outputs (dossier, name, format, body, added) values (?, 'later', 'hologram', 'b', '2026-12-28')", [&id]).unwrap();
         let d = load_dossier(&home.join("pentagon.db"), id.parse().unwrap()).unwrap();
         let outputs: std::collections::HashMap<&str, &Value> =
             d["outputs"].as_array().unwrap().iter().map(|o| (o["name"].as_str().unwrap(), o)).collect();
@@ -198,6 +214,20 @@ mod tests {
         assert_eq!(outputs["html"]["html"], outputs["html"]["body"]);
         assert_eq!((&outputs["text"]["format"], &outputs["text"]["html"]), (&json!("text"), &Value::Null));
         assert_eq!((&outputs["later"]["body"], &outputs["later"]["html"]), (&json!("b"), &Value::Null));
+
+        // a structure's users, from pentagon.py itself; it reads PENTAGON_HOME, which this process mustn't set, so a wrapper does
+        std::fs::create_dir_all(home.join("structures")).unwrap();
+        std::fs::write(home.join("structures/rfc.md"), "# RFC\n").unwrap();
+        Connection::open(home.join("pentagon.db")).unwrap().execute("update outputs set structure = 'rfc' where name = 'markdown'", []).unwrap();
+        let d = load_dossier(&home.join("pentagon.db"), id.parse().unwrap()).unwrap();
+        assert!(d["outputs"].as_array().unwrap().iter().any(|o| o["structure"] == "rfc" && o["published"].is_null()));
+        let wrapper = home.join("wrapper.py");
+        std::fs::write(&wrapper, format!("import os, runpy, sys\nos.environ['PENTAGON_HOME'] = {home:?}\nsys.argv[0] = '../pentagon.py'\n\
+                                          runpy.run_path('../pentagon.py', run_name='__main__')\n")).unwrap();
+        let s = load_structures(&wrapper).unwrap();
+        assert_eq!((&s[0]["name"], &s[0]["outputs"][0]["topic"]), (&json!("rfc"), &json!("Acme rollout")));
+        assert!(s[0]["problems"].as_array().unwrap().len() > 1, "{s}");
+        assert!(load_structures(&home.join("nope.py")).unwrap_err().contains("nope.py failed: "));
 
         // one dossier per mood, aged by rewriting its timestamps
         let brief = home.join("brief.md");
