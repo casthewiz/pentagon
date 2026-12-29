@@ -7,7 +7,8 @@
   "app": {
     "withGlobalTauri": true,
     "windows": [{"title": "Pentagon", "width": 1100, "height": 760}],
-    "security": {"csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"}
+    "security": {"csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'",
+                 "dangerousDisableAssetCspModification": ["style-src"]}
   },
   "bundle": {"active": true, "icon": ["icons/icon.png", "icons/icon.icns"]}
 }

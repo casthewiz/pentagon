@@ -2,6 +2,7 @@
 """pentagon: gather intelligence on a topic from every source an agent can reach, into cited dossiers.
 
   pentagon.py dossier new TOPIC | list | show ID [--json] | brief ID FILE
+  pentagon.py output add ID FILE [--name NAME] [--format markdown|html|text]
   pentagon.py finding add ID --source S --excerpt TEXT [--url U] [--title T] [--at WHEN]
   pentagon.py gap add ID --source S --reason TEXT
   pentagon.py prism follow ID [--alias A ...] [--every MIN] | unfollow ID | list
@@ -42,8 +43,13 @@ create table if not exists watches (dossier integer primary key references dossi
 create table if not exists cursors (dossier integer not null, source text not null, at text not null, primary key (dossier, source));
 create table if not exists candidates (id integer primary key, dossier integer not null references dossiers(id),
   source text not null, title text, url text, excerpt text not null, at text, added text not null, classified text, relevant integer);
+create table if not exists outputs (dossier integer not null references dossiers(id), name text not null, format text not null,
+  body text not null, added text not null, primary key (dossier, name));
 """
-WRITES = re.compile(r"\b(?:finding add|gap add|dossier brief)\s+(\d+)\b")
+# an output's format is declared or read off its extension, never guessed from its contents; the app has a viewer for each
+FORMATS = ("markdown", "html", "text")
+EXTENSIONS = {"": "markdown", ".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html", ".txt": "text"}
+WRITES = re.compile(r"\b(?:finding add|gap add|output add|dossier brief)\s+(\d+)\b")
 URL = re.compile(r"https?://[^\s\"'<>)\]]+")
 TRACKING = re.compile(r"(?:pvs|usp|utm_\w+)(?:=|$)", re.I)  # query params that don't change what a link points to
 LABEL = "com.casthewiz.pentagon.prism"
@@ -72,6 +78,12 @@ def db():
     con.executescript(SCHEMA)
     if "via" not in {r[1] for r in con.execute("pragma table_info(findings)")}:  # databases from before prism
         con.execute("alter table findings add column via text")
+    # briefs from before outputs lived in dossiers.brief, which stays as it was and is no longer written
+    old = ("from dossiers d where brief is not null and not exists "
+           "(select 1 from outputs where dossier = d.id and name = 'brief')")
+    if con.execute(f"select 1 {old}").fetchone():
+        con.execute(f"insert or ignore into outputs select id, 'brief', 'markdown', brief, created {old}")
+        con.commit()
     return con
 
 
@@ -130,11 +142,11 @@ def cmd_dossier(a):
             print(f"{r['id']:>4}  {r['created'][:10]}  {r['n']:>3} findings  {r['topic']}")
         return
     if a.action == "brief":
-        dossier(con, a.arg)
-        con.execute("update dossiers set brief = ? where id = ?", (Path(a.file).read_text(), a.arg))
-        con.commit()
-        return
+        return add_output(con, a.arg, a.file, "brief", a.format)
     d = dict(dossier(con, a.arg))
+    d["outputs"] = [dict(r) for r in con.execute(
+        "select name, format, body, added from outputs where dossier = ? order by name <> 'brief', name", (a.arg,))]
+    d["brief"] = next((o["body"] for o in d["outputs"] if o["name"] == "brief"), None)
     d["findings"] = [dict(r) for r in con.execute("select * from findings where dossier = ? order by source, id", (a.arg,))]
     d["gaps"] = [dict(r) for r in con.execute("select * from gaps where dossier = ? order by source", (a.arg,))]
     d["calls"] = [dict(r) for r in con.execute(
@@ -155,12 +167,32 @@ def cmd_dossier(a):
         print(f"- [{head}]({f['url']}){when}" if f["url"] else f"- {head}{when}")
         if f["title"]:
             print(f"  {f['excerpt']}")
+    others = [o for o in d["outputs"] if o["name"] != "brief"]
+    if others:
+        print("\n## Outputs\n")
+        for o in others:
+            print(f"- {o['name']} ({o['format']})")
     if d["gaps"]:
         print("\n## Gaps\n")
         for g in d["gaps"]:
             print(f"- {g['source']}: {g['reason']}")
     if d["calls"]:
         print(f"\n## Calls\n\n{len(d['calls'])} MCP calls: " + ", ".join(sorted({c['tool'] for c in d['calls']})))
+
+
+def add_output(con, id, file, name, format):
+    """Attach a file to the dossier as the output of that name, replacing the one it had."""
+    dossier(con, id)
+    file = Path(file)
+    format = format or EXTENSIONS.get(file.suffix.lower())
+    if not format:
+        sys.exit(f"no format for {file.suffix} files: pass --format {'|'.join(FORMATS)}")
+    con.execute("insert or replace into outputs values (?, ?, ?, ?, ?)", (id, name, format, file.read_text(encoding="utf-8"), now()))
+    con.commit()
+
+
+def cmd_output(a):
+    add_output(db(), a.id, a.file, a.name or Path(a.file).name, a.format)
 
 
 def cmd_finding(a):
@@ -569,6 +601,7 @@ def app_build(a):
     if current and not git("status", "--porcelain", "--", "app"):
         return print(f"{now()} {APP} is already at {head[:7]}")
     print(f"{now()} building Pentagon.app at {head[:7]}", flush=True)
+    db().close()  # the app only reads, so bring the schema up to the one it expects
     env = {**os.environ, "PATH": f"{Path.home() / '.cargo/bin'}:{os.environ.get('PATH', '')}"}  # git GUIs and launchd lack it
     subprocess.run(["cargo", "tauri", "build", "--bundles", "app"], cwd=ROOT / "app", env=env, check=True)
     running = subprocess.run(["pgrep", "-x", "pentagon-app"], capture_output=True).returncode == 0
@@ -628,9 +661,17 @@ def main():
     d = sub.add_parser("dossier")
     d.add_argument("action", choices=["new", "list", "show", "brief"])
     d.add_argument("arg", nargs="?", help="topic for new, dossier id otherwise")
-    d.add_argument("file", nargs="?", help="markdown file for brief")
+    d.add_argument("file", nargs="?", help="file for brief")
+    d.add_argument("--format", choices=FORMATS, help="the brief's format; default: from its extension")
     d.add_argument("--json", action="store_true")
     d.set_defaults(fn=cmd_dossier)
+    o = sub.add_parser("output", help="attach a file to a dossier; the app shows it by its format")
+    o.add_argument("action", choices=["add"])
+    o.add_argument("id", type=int)
+    o.add_argument("file")
+    o.add_argument("--name", help="default: the file's name; `brief` is the dossier's brief")
+    o.add_argument("--format", choices=FORMATS, help="default: from the extension; none means markdown")
+    o.set_defaults(fn=cmd_output)
     f = sub.add_parser("finding")
     f.add_argument("action", choices=["add"])
     f.add_argument("id", type=int)

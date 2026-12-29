@@ -57,6 +57,14 @@ by whom, what's open or contested, and who to ask. Every sentence that states
 a fact cites its source by link. Where sources disagree, say so and cite
 both. End with the gaps, so the reader knows what wasn't checked.
 
+If the user also wants something else out of it (an HTML report, a timeline),
+attach that beside the brief. Its format comes from the extension (`.md`,
+`.html`, `.txt`) or `--format`:
+
+```bash
+python3 $P output add <id> /path/to/report.html
+```
+
 ## 4. Report
 
 Give the user the brief and the dossier id. They can open it in the pentagon

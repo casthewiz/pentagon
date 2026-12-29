@@ -22,7 +22,14 @@
   main { overflow-y: auto; padding: 24px 32px; }
   h2 { margin: 0 0 4px; font-size: 22px; }
   h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 28px 0 8px; }
-  .brief { white-space: pre-wrap; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; }
+  .output { display: block; width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  div.output { white-space: pre-wrap; overflow-wrap: anywhere; padding: 14px 16px; }
+  div.output.source { font: 12px/1.5 ui-monospace, monospace; }
+  iframe.output { min-height: 60px; }
+  iframe.output.html { background: #fff; color-scheme: light; } /* a page that sets no background expects white */
+  .bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: 28px 0 8px; }
+  .bar button { font: inherit; font-size: 12px; color: var(--muted); background: none; border: 1px solid transparent; border-radius: 6px; padding: 2px 10px; cursor: pointer; }
+  .bar button[aria-pressed="true"] { color: var(--ink); background: var(--panel); border-color: var(--line); }
   .coverage { display: grid; grid-template-columns: 90px 1fr 40px; gap: 6px 10px; align-items: center; }
   .track { height: 10px; background: var(--line); border-radius: 5px; overflow: hidden; }
   .fill { height: 100%; background: var(--bar); }
@@ -69,8 +76,9 @@
 const { invoke } = window.__TAURI__.core;
 const openUrl = window.__TAURI__.opener.openUrl;
 let current = null, shown = "";
+let output = null, view = null, tall = 0; // the output and view picked in the open dossier, and how tall its frame last was
 
-// Source text is untrusted: everything goes in through textContent, links only if http(s).
+// Source text is untrusted: everything goes in through textContent, links only if http(s). Outputs render in frame().
 function el(tag, attrs = {}, ...kids) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) k === "text" ? (e.textContent = v) : e.setAttribute(k, v);
@@ -89,6 +97,60 @@ const mascot = (m, size) => el("span", { class: `stage ${m}`, title: MOODS[m] },
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
+// the views each stored format has, its own first; any other format is shown raw
+const VIEWS = { markdown: ["Markdown", "HTML source", "Raw"], html: ["HTML", "Raw"] };
+const PROSE = `<style>:root { color-scheme: light dark; } body { margin: 14px 16px; font: 14px/1.5 -apple-system, system-ui, sans-serif; overflow-wrap: anywhere; }
+  body > :first-child { margin-top: 0; } body > :last-child { margin-bottom: 0; } h1 { font-size: 20px; } h2 { font-size: 17px; } h3 { font-size: 15px; }
+  a { color: light-dark(#3b6fd8, #6d9bf1); } pre { white-space: pre-wrap; } table { border-collapse: collapse; } th, td { border: 1px solid #8886; padding: 4px 8px; text-align: left; }
+  blockquote { margin-left: 0; padding-left: 12px; border-left: 3px solid #8886; }</style>`;
+
+// Rendered HTML, untrusted: without allow-scripts nothing in it runs, and the app's CSP, which it inherits, fetches nothing remote.
+// Its own CSS works because tauri.conf.json keeps Tauri from adding nonces to style-src, which would turn unsafe-inline off.
+// allow-same-origin lets the app size it and aim its links at the window, where main.rs sends them to the browser.
+function frame(o) {
+  const f = el("iframe", { class: `output ${o.format}`, title: o.name, sandbox: "allow-same-origin allow-top-navigation",
+    srcdoc: '<base href="about:srcdoc">' + (o.format === "markdown" ? PROSE : "") + o.html });
+  f.style.height = `${tall}px`; // a redraw keeps the page's scroll
+  f.onload = () => {
+    if (!f.contentDocument) return; // it tried to go elsewhere (a meta refresh) and the CSP stopped it
+    for (const a of f.contentDocument.querySelectorAll("a[href], area[href]"))
+      a.setAttribute("target", /^https?:/i.test(a.getAttribute("href").trim()) ? "_top" : "_self"); // an SVG link has no a.target to set
+    new ResizeObserver(() => {
+      if (!f.contentDocument) return;
+      const main = document.getElementById("main"), top = main.scrollTop;
+      f.style.height = "0"; // measured from nothing, so it can shrink; that clamps the page's scroll
+      f.style.height = `${tall = f.contentDocument.documentElement.scrollHeight + 2}px`;
+      main.scrollTop = top;
+    }).observe(f);
+  };
+  return f;
+}
+
+function viewer(outputs) {
+  const box = el("section");
+  const draw = () => {
+    const o = outputs.find(o => o.name === output) ?? outputs[0];
+    const views = VIEWS[o.format] ?? ["Raw"], v = views.includes(view) ? view : views[0];
+    const group = (label, names, on, pick) => el("div", { role: "group", "aria-label": label }, ...names.map(n => {
+      const b = el("button", { text: n, "aria-pressed": String(n === on) });
+      b.onclick = () => {
+        const i = [...box.querySelectorAll("button")].indexOf(b);
+        pick(n);
+        draw();
+        box.querySelectorAll("button")[i].focus();
+      };
+      return b;
+    }));
+    box.replaceChildren(
+      el("div", { class: "bar" }, group("Output", outputs.map(o => o.name), o.name, n => { output = n; view = null; tall = 0; }),
+        group("View", views, v, n => { view = n; })),
+      v === "Raw" ? el("div", { class: "output", text: o.body })
+        : v === "HTML source" ? el("div", { class: "output source", text: o.html }) : frame(o));
+  };
+  draw();
+  return box;
+}
+
 async function refresh() {
   const list = await invoke("dossiers");
   if (current === null && list.length) current = list[0].id; // open on the newest
@@ -99,7 +161,7 @@ async function refresh() {
       el("span"),
       el("div", { class: "meta", text: `${d.created.slice(0, 10)} · ${plural(d.findings, "finding")} · ${plural(d.gaps, "gap")}`
         + (d.unsorted ? ` · ${d.unsorted} unsorted` : "") }));
-    b.onclick = () => { current = d.id; refresh(); };
+    b.onclick = () => { if (current !== d.id) output = view = null, tall = 0; current = d.id; refresh(); };
     return b;
   }) : [el("p", { class: "empty", text: "No dossiers yet." })]));
   if (current !== null) show(await invoke("dossier", { id: current }));
@@ -139,7 +201,7 @@ function show(d) {
   document.getElementById("main").replaceChildren(
     el("header", {}, mascot(d.mood, 56), el("div", {}, el("h2", { text: d.topic }),
       el("div", { class: "meta", text: `${MOODS[d.mood]} · opened ${d.created.slice(0, 16).replace("T", " ")} UTC${listening}` }))),
-    ...(d.brief ? [el("h3", { text: "Brief" }), el("div", { class: "brief", text: d.brief })] : []),
+    ...(d.outputs.length ? [viewer(d.outputs)] : []),
     el("h3", { text: "Coverage" }), coverage,
     el("h3", { text: "Findings" }), ...(findings.length ? findings : [el("p", { class: "empty", text: "None yet." })]),
     ...(d.candidates.length ? [el("h3", { text: `Unsorted (${d.candidates.length})` }),
