@@ -12,7 +12,7 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.5 -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--ink);
-         display: grid; grid-template-columns: 280px 1fr; height: 100vh; }
+         display: grid; grid-template-columns: 280px 1fr auto; height: 100vh; }
   nav { border-right: 1px solid var(--line); overflow-y: auto; background: var(--panel); }
   nav h1 { font-size: 15px; margin: 0; padding: 16px; letter-spacing: .04em; color: var(--accent); }
   nav button { all: unset; box-sizing: border-box; display: grid; grid-template-columns: 26px 1fr; gap: 0 10px; align-items: center; width: 100%; padding: 10px 16px; cursor: pointer; border-top: 1px solid var(--line); }
@@ -20,6 +20,12 @@
   nav button[aria-current="true"] { box-shadow: inset 3px 0 var(--bar); background: var(--bg); }
   .meta { color: var(--muted); font-size: 12px; }
   main { overflow-y: auto; padding: 24px 32px; }
+  #toc { width: 200px; overflow-y: auto; padding: 16px 0; border-left: 1px solid var(--line); background: var(--panel); }
+  #toc:empty { display: none; }
+  #toc button { all: unset; box-sizing: border-box; display: block; width: 100%; padding: 4px 16px; font-size: 12px; color: var(--muted); cursor: pointer; overflow-wrap: anywhere; }
+  #toc button.sub { padding-left: 28px; }
+  #toc button:hover, #toc button:focus-visible { color: var(--ink); background: var(--bg); }
+  #toc button[aria-current="true"] { color: var(--ink); box-shadow: inset 3px 0 var(--bar); }
   h2 { margin: 0 0 4px; font-size: 22px; }
   h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 28px 0 8px; }
   .output { display: block; width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
@@ -84,6 +90,7 @@
 <body>
 <nav><h1>PENTAGON</h1><button id="structures">Structures</button><div id="list"></div></nav>
 <main id="main"><p class="empty">Pick a dossier, or start one with the pentagon-canvass skill.</p></main>
+<aside id="toc" aria-label="On this page"></aside>
 <script>
 const { invoke } = window.__TAURI__.core;
 const openUrl = window.__TAURI__.opener.openUrl;
@@ -124,6 +131,7 @@ function frame(o) {
     srcdoc: '<base href="about:srcdoc">' + (o.format === "markdown" ? PROSE : "") + o.html });
   f.style.height = `${tall}px`; // a redraw keeps the page's scroll
   f.onload = () => {
+    toc(); // its headings exist only now
     if (!f.contentDocument) return; // it tried to go elsewhere (a meta refresh) and the CSP stopped it
     for (const a of f.contentDocument.querySelectorAll("a[href], area[href]"))
       a.setAttribute("target", /^https?:/i.test(a.getAttribute("href").trim()) ? "_top" : "_self"); // an SVG link has no a.target to set
@@ -133,10 +141,46 @@ function frame(o) {
       f.style.height = "0"; // measured from nothing, so it can shrink; that clamps the page's scroll
       f.style.height = `${tall = f.contentDocument.documentElement.scrollHeight + 2}px`;
       main.scrollTop = top;
+      mark();
     }).observe(f);
   };
   return f;
 }
+
+// The table of contents: the page's headings, the open output (it has no heading of its own, so data-toc names it), and the headings in its frame.
+let entries = [], clicked = null; // each entry's button and target; the last click, which holds until the page scrolls
+function toc() {
+  const entry = (target, text, sub) => {
+    const b = el("button", { text, class: sub ? "sub" : "" });
+    target.style.scrollMarginTop = "16px"; // set here, since the page's CSS doesn't reach into a frame
+    b.onclick = () => {
+      target.scrollIntoView();
+      clicked = { target, at: document.getElementById("main").scrollTop };
+      mark();
+    };
+    return { b, target };
+  };
+  entries = [...document.querySelectorAll("main :is(h2, h3, h4, [data-toc], iframe)")].flatMap(e =>
+    e.tagName !== "IFRAME" ? [entry(e, e.dataset.toc ?? e.textContent, e.tagName === "H4")]
+      : [...e.contentDocument?.querySelectorAll("h1, h2") ?? []].filter(h => h.textContent.trim() && h.getClientRects().length)
+        .map(h => entry(h, h.textContent, true)));
+  document.getElementById("toc").replaceChildren(...entries.map(e => e.b));
+  mark();
+}
+
+// Highlights the last entry above a line near the top of the page. Over the last screenful the line slides down, so the
+// sections that can't reach the top get their turn.
+function mark() {
+  const main = document.getElementById("main");
+  const slide = Math.min(main.scrollTop, main.scrollTop + 2 * main.clientHeight - main.scrollHeight);
+  const top = t => t.getBoundingClientRect().top + (t.ownerDocument.defaultView.frameElement?.getBoundingClientRect().top ?? 0);
+  const on = entries.find(e => e.target === clicked?.target && main.scrollTop === clicked.at)
+    ?? entries.findLast(e => top(e.target) <= 24 + Math.max(0, slide)) ?? entries[0];
+  for (const e of entries) e.b.setAttribute("aria-current", String(e === on));
+  on?.b.scrollIntoView({ block: "nearest" });
+}
+document.getElementById("main").onscroll = mark;
+new MutationObserver(toc).observe(document.getElementById("main"), { childList: true, subtree: true });
 
 function viewer(outputs) {
   const box = el("section");
@@ -153,6 +197,7 @@ function viewer(outputs) {
       };
       return b;
     }));
+    box.dataset.toc = o.name;
     box.replaceChildren(
       el("div", { class: "bar" }, group("Output", outputs.map(o => o.name), o.name, n => { output = n; view = null; tall = 0; }),
         group("View", views, v, n => { view = n; })),
