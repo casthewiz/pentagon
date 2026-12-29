@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -232,9 +233,10 @@ class Pentagon(unittest.TestCase):
 
     def test_sweep_resumes_a_cut_off_source(self):
         self.sweep_config(items_per_sweep=2)
+        at = [(datetime.now(timezone.utc) - timedelta(days=3 - n)).isoformat(timespec="seconds") for n in range(3)]  # within lookback_days
         (self.tmp / "fake.py").write_text(
             "def search(terms, since, limit, token):\n"
-            "    hits = [{'title': f'acme {n}', 'url': f'https://x/{n}', 'excerpt': 'acme', 'at': f'2026-12-2{n}T00:00:00+00:00'}"
+            f"    hits = [{{'title': f'acme {{n}}', 'url': f'https://x/{{n}}', 'excerpt': 'acme', 'at': {at}[n]}}"
             " for n in (2, 1, 0)]\n"
             "    return sorted([h for h in hits if h['at'] >= since], key=lambda h: h['at'])[:limit]\n")
         a = self.run_p("dossier", "new", "Acme").stdout.strip()
